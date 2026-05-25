@@ -1,0 +1,88 @@
+# --------------------------------------------------------------------------
+# Trailmark .gitignore
+# Goal: keep the repository free of anything that could leak the original
+# author's identity, paths or local environment.
+# --------------------------------------------------------------------------
+
+# ---- Python -------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+.Python
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ---- Virtual environments ----------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+.python-version
+.pdm.toml
+.pdm-python
+poetry.lock
+
+# ---- PyInstaller / build artifacts -------------------------------------
+build/
+dist/
+release-assets/
+artifacts/
+*.spec.bak
+*.manifest
+
+# ---- IDE / Editor metadata (NEVER commit) ------------------------------
+.idea/
+.vscode/
+.cursor/
+.fleet/
+.zed/
+.history/
+*.iml
+*.swp
+*.swo
+*.suo
+*~
+pyrightconfig.json
+.pyre/
+.dmypy.json
+
+# ---- Type checkers / linters caches ------------------------------------
+.mypy_cache/
+.pytype/
+.ruff_cache/
+.pylint.d/
+
+# ---- Test / coverage caches --------------------------------------------
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+
+# ---- Logs --------------------------------------------------------------
+*.log
+trailmark.log
+.trailmark/
+
+# ---- OS noise ----------------------------------------------------------
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ---- Local config snapshots (analyst-specific) -------------------------
+config.local.json
+config.local.*.json
+
+# ---- Misc archives ------------------------------------------------------
+*.tar.gz
+*.tar.xz
+*.zip
+*.7z

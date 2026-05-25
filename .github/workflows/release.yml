@@ -1,0 +1,212 @@
+name: Release
+
+# ---------------------------------------------------------------------------
+# Build a metadata-sanitized Windows executable for Trailmark and publish it
+# as a GitHub Release asset whenever a semver-style tag (v*.*.*) is pushed.
+#
+# Design goals:
+#   * The build never runs on a developer's workstation. Only GitHub-hosted
+#     ephemeral Windows runners (anonymous, no persistent identity) produce
+#     release artifacts.
+#   * The source is staged into a neutral path (C:\build\trailmark) before
+#     PyInstaller is invoked, so the encoded paths inside the .exe never
+#     contain a user profile name.
+#   * SOURCE_DATE_EPOCH + PYTHONHASHSEED + a pinned Python version make the
+#     resulting binary deterministic enough that the SHA256 only changes when
+#     the source does.
+#   * A post-build audit (ci/check_clean_binary.py) refuses to publish a
+#     release if any user / host / IDE identifier slipped in.
+# ---------------------------------------------------------------------------
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to use when running manually (e.g. v1.0.0)'
+        required: true
+        default: 'v0.0.0-manual'
+
+permissions:
+  contents: write    # required for softprops/action-gh-release to publish
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRODUCT_NAME: Trailmark
+  PYTHON_VERSION: '3.12.7'
+  BUILD_DIR: 'C:\build\trailmark'
+  # Pin to 2024-01-01T00:00:00Z so PyInstaller emits a deterministic PE
+  # timestamp (the bootloader honors SOURCE_DATE_EPOCH since 6.0).
+  SOURCE_DATE_EPOCH: '1704067200'
+  PYTHONHASHSEED: '0'
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  PIP_NO_PYTHON_VERSION_WARNING: '1'
+
+jobs:
+  build:
+    name: Build (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Resolve release tag
+        id: tag
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $tag = '${{ inputs.tag }}'
+          } else {
+            $tag = '${{ github.ref_name }}'
+          }
+          if (-not $tag) { throw 'Could not resolve release tag.' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          Write-Host "Release tag: $tag"
+
+      - name: Checkout source (shallow, no credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          architecture: 'x64'
+
+      - name: Verify runner environment is anonymous
+        shell: pwsh
+        run: |
+          Write-Host "Runner user : $env:USERNAME"
+          Write-Host "Runner host : $env:COMPUTERNAME"
+          Write-Host "Runner OS   : $env:RUNNER_OS"
+          # Fail fast if this somehow ends up running on a self-hosted runner
+          # with a real user profile.
+          if ($env:USERNAME -notmatch '^(runneradmin|Administrator|SYSTEM)$') {
+            Write-Warning "Unexpected runner user '$env:USERNAME' - aborting to avoid leaking identity."
+            exit 1
+          }
+
+      - name: Stage source into neutral build directory
+        shell: pwsh
+        run: |
+          $dest = "${{ env.BUILD_DIR }}"
+          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+          New-Item -Path $dest -ItemType Directory -Force | Out-Null
+          # Copy only project sources; exclude .git, CI, IDE, and cache dirs.
+          $excludeDirs = @(
+            '.git', '.github', '.vscode', '.idea', '.cursor', '.fleet',
+            '.venv', 'venv', 'env', '__pycache__', '.pytest_cache',
+            '.ruff_cache', '.mypy_cache', 'dist', 'build', 'artifacts'
+          )
+          robocopy . $dest /E /XD $excludeDirs /NFL /NDL /NJH /NJS /NC /NS /NP
+          # robocopy uses exit codes >= 8 to signal real failures.
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with code $LASTEXITCODE" }
+          exit 0
+
+      - name: Install build dependencies (no cache)
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          python -m pip install --upgrade pip --no-cache-dir
+          python -m pip install --no-cache-dir -r requirements.txt
+
+      - name: Build executable with PyInstaller
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          # --clean: nuke any stale Analysis cache (there shouldn't be one,
+          # but belt + braces).
+          python -m PyInstaller --clean --noconfirm build.spec
+          if (-not (Test-Path 'dist\Trailmark.exe')) {
+            throw 'Build did not produce dist\Trailmark.exe'
+          }
+
+      - name: Audit binary for leaked identifiers
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          python ci\check_clean_binary.py dist\Trailmark.exe
+
+      - name: Compute SHA256 + collect assets
+        id: hash
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          $exe = 'dist\Trailmark.exe'
+          $sha = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $shaFile = 'dist\Trailmark.exe.sha256'
+          "$sha  Trailmark.exe" | Out-File -FilePath $shaFile -Encoding ascii -NoNewline
+          Write-Host "SHA256: $sha"
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+
+          New-Item -Path 'release-assets' -ItemType Directory -Force | Out-Null
+          Copy-Item $exe release-assets\Trailmark.exe
+          Copy-Item $shaFile release-assets\Trailmark.exe.sha256
+
+      - name: Print PE summary
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          $exe = 'dist\Trailmark.exe'
+          $info = Get-Item $exe
+          Write-Host "----- PE summary -----"
+          Write-Host "Path     : $($info.FullName)"
+          Write-Host "Length   : $($info.Length) bytes"
+          Write-Host "Created  : $($info.CreationTimeUtc) UTC"
+          Write-Host "Modified : $($info.LastWriteTimeUtc) UTC"
+          # Confirm no VS_VERSION_INFO embedded
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host "----- VersionInfo (should all be blank) -----"
+          Write-Host "CompanyName     : '$($vi.CompanyName)'"
+          Write-Host "FileDescription : '$($vi.FileDescription)'"
+          Write-Host "FileVersion     : '$($vi.FileVersion)'"
+          Write-Host "InternalName    : '$($vi.InternalName)'"
+          Write-Host "LegalCopyright  : '$($vi.LegalCopyright)'"
+          Write-Host "OriginalFilename: '$($vi.OriginalFilename)'"
+          Write-Host "ProductName     : '$($vi.ProductName)'"
+          Write-Host "ProductVersion  : '$($vi.ProductVersion)'"
+
+      - name: Upload workflow artifact (always)
+        uses: actions/upload-artifact@v4
+        with:
+          name: trailmark-${{ steps.tag.outputs.tag }}-windows-x64
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            ${{ env.BUILD_DIR }}\release-assets\Trailmark.exe
+            ${{ env.BUILD_DIR }}\release-assets\Trailmark.exe.sha256
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Trailmark ${{ steps.tag.outputs.tag }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## Trailmark ${{ steps.tag.outputs.tag }}
+
+            Built on an ephemeral GitHub-hosted Windows runner. No author,
+            company or workstation identity is embedded in the binary.
+
+            **SHA256:** `${{ steps.hash.outputs.sha256 }}`
+
+            Verify after download:
+
+            ```powershell
+            (Get-FileHash -Algorithm SHA256 .\Trailmark.exe).Hash.ToLower() -eq '${{ steps.hash.outputs.sha256 }}'
+            ```
+          files: |
+            ${{ env.BUILD_DIR }}\release-assets\Trailmark.exe
+            ${{ env.BUILD_DIR }}\release-assets\Trailmark.exe.sha256
