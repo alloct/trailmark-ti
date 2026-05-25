@@ -7,8 +7,11 @@ This spec is intentionally minimal and metadata-sanitized:
 * No ``version`` argument is passed to ``EXE()`` so the produced PE has **no
   VERSION_INFO resource** at all (no Author, Company, Product, Copyright or
   Description strings).
-* ``strip=True`` discards remaining debug symbols where the strip utility is
-  available.
+* ``strip=False`` because the GNU ``strip`` utility was designed for ELF
+  binaries; running it against Windows PE files (notably the bundled
+  ``pythonXY.dll``) corrupts the DLL and causes the bootloader to fail at
+  startup with ``LoadLibrary: Invalid access to memory location``. PyInstaller
+  documents ``strip`` as Unix-only.
 * ``upx=False`` keeps the binary unpacked - UPX-compressed executables are
   routinely flagged as malware by EDR / AV.
 * ``console=False`` produces a windowed GUI binary (no leaking console
@@ -88,7 +91,7 @@ exe = EXE(  # noqa: F821
     name="Trailmark",
     debug=False,
     bootloader_ignore_signals=False,
-    strip=True,
+    strip=False,
     upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
