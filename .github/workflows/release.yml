@@ -117,6 +117,31 @@ jobs:
         run: |
           python -m pip install --upgrade pip --no-cache-dir
           python -m pip install --no-cache-dir -r requirements.txt
+          # Pillow is a build-only dependency used to convert the source PNG
+          # into a multi-resolution Windows .ico (PyInstaller on Windows
+          # accepts only the .ico format).
+          python -m pip install --no-cache-dir "pillow==10.4.0"
+
+      - name: Generate Windows .ico from source PNG
+        shell: pwsh
+        working-directory: ${{ env.BUILD_DIR }}
+        run: |
+          if (-not (Test-Path 'assets\icon.png')) {
+            Write-Host 'No assets\icon.png found, skipping icon generation.'
+            exit 0
+          }
+          $py = @'
+          from PIL import Image
+          src = Image.open(r"assets/icon.png").convert("RGBA")
+          sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+          src.save(r"assets/app.ico", format="ICO", sizes=sizes)
+          '@
+          $py | Out-File -FilePath build_icon.py -Encoding ascii
+          python build_icon.py
+          if (-not (Test-Path 'assets\app.ico')) {
+            throw 'Failed to generate assets\app.ico from assets\icon.png'
+          }
+          Write-Host "Generated assets\app.ico ($((Get-Item assets\app.ico).Length) bytes)"
 
       - name: Build executable with PyInstaller
         shell: pwsh

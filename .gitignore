@@ -32,6 +32,8 @@ release-assets/
 artifacts/
 *.spec.bak
 *.manifest
+# Generated at build time from assets/icon.png by the release workflow.
+assets/app.ico
 
 # ---- IDE / Editor metadata (NEVER commit) ------------------------------
 .idea/

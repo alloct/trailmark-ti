@@ -33,6 +33,10 @@ from PyInstaller.utils.hooks import collect_submodules
 block_cipher = None
 
 project_root = Path(SPECPATH).resolve()  # noqa: F821 - injected by PyInstaller
+# The source-of-truth icon is ``assets/icon.png``. The release workflow
+# converts it to a multi-resolution ``assets/app.ico`` before PyInstaller is
+# invoked (PyInstaller on Windows accepts only ``.ico``). For local builds
+# without that conversion, this falls back to no icon.
 icon_candidate = project_root / "assets" / "app.ico"
 icon_path = str(icon_candidate) if icon_candidate.exists() else None
 
