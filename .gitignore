@@ -1,9 +1,5 @@
 # --------------------------------------------------------------------------
 # Trailmark .gitignore
-# Goal: keep the repository free of anything that could leak the original
-# author's identity, paths or local environment.
-# --------------------------------------------------------------------------
-
 # ---- Python -------------------------------------------------------------
 __pycache__/
 *.py[cod]

@@ -27,7 +27,7 @@ DB Browser by hand again.
   download-annotation rows are parsed alongside visits, with the source URL,
   destination path, MIME type, size, and state captured on every record. An
   **Event** filter (`All / History only / Downloads only / File artifacts
-  only`) and a dedicated **Download Target** + **Size** column make it easy
+  only`) and dedicated **Download Target** + **Size** columns make it easy
   to pivot between the two.
 - **Per-column quick filters** - right-click any cell to *Filter to* or
   *Exclude* that value. Active filters appear as removable chips above the
@@ -51,132 +51,74 @@ DB Browser by hand again.
   compatibility), JSON, or a self-contained dark-themed HTML report -
   download fields and an in-report *Downloads only* toggle included.
 - **CLI mode** for headless triage and CI pipelines (`main.py --scan ...`).
-- **Single-file `Trailmark.exe`** built by GitHub Actions on an ephemeral
-  runner - no Python install required on the analyst's workstation, and **no
-  build environment identity is embedded in the binary**.
 
 ---
 
-## Project layout
+## Download options
 
-```
-Trailmark/
-+- main.py                       # GUI + --scan CLI entry point
-+- build.spec                    # PyInstaller single-file recipe (zero metadata)
-+- requirements.txt
-+- README.md
-+- .gitignore
-+- .github/
-|  +- workflows/
-|     +- release.yml             # Tag-triggered clean cloud release pipeline
-+- ci/
-|  +- check_clean_binary.py      # Post-build identifier leak audit
-+- trailmark/
-   +- __init__.py
-   +- config.py                  # Persistent settings + default keyword list
-   +- logging_setup.py           # Rotating log handler
-   +- scanner.py                 # Recursive artifact discovery
-   +- parser.py                  # SQLite parsers (Chromium / Firefox / Safari / folder)
-   +- exporter.py                # CSV / JSON / HTML exporters
-   +- gui.py                     # PyQt6 dark-themed multi-panel main window
-```
+Two ways to run Trailmark - pick whichever fits your workflow.
 
----
+### Option 1: Pre-built Windows binary (recommended for analysts)
 
-## Quick start (development)
+Grab the latest `Trailmark.exe` from the
+[Releases page](https://github.com/alloct/trailmark/releases/latest) and
+double-click it. No Python install required.
+
+Each release also ships a `Trailmark.exe.sha256` file. Verify the download:
 
 ```powershell
+(Get-FileHash -Algorithm SHA256 .\Trailmark.exe).Hash.ToLower()
+# compare against the value in Trailmark.exe.sha256 / the release notes
+```
+
+### Option 2: Run from source (Python)
+
+Cross-platform, useful when you want to read or modify the code, run the
+CLI on Linux/macOS, or pull bleeding-edge changes from `main`.
+
+Requirements:
+
+- Python **3.10+** (3.12 recommended)
+- Pip
+- For the GUI: a desktop session that can host Qt (Windows, macOS, or a
+  Linux X11/Wayland session - on a headless box use the CLI mode below)
+
+```bash
+git clone https://github.com/alloct/trailmark.git
+cd trailmark
+
+# create + activate a virtual environment
 python -m venv .venv
+# Windows PowerShell:
 .\.venv\Scripts\Activate.ps1
+# macOS / Linux:
+source .venv/bin/activate
+
 pip install -r requirements.txt
 python main.py
 ```
 
-### CLI mode
-
-Useful for batch triage or unattended hunts:
-
-```powershell
-python main.py --scan "D:\Triage\C\Users" --export csv  --output triage.csv
-python main.py --scan "D:\Triage"          --export html --output report.html --hash
-python main.py --scan "D:\Triage" --debug   # also prints JSON sample of the first 5 rows
-```
-
 ---
 
-## Building locally (optional)
+## CLI mode
 
-> The official release binary is produced in CI - see below. Local builds
-> are useful for development only.
-
-```powershell
-pip install -r requirements.txt
-pyinstaller --clean --noconfirm build.spec
-# -> dist\Trailmark.exe
-```
-
-If you want an icon, drop `assets\app.ico` before building and the spec
-picks it up automatically.
-
----
-
-## Release pipeline (`.github/workflows/release.yml`)
-
-Trailmark releases are produced **only** by GitHub-hosted, ephemeral
-Windows runners - never by a developer workstation. The pipeline is
-designed to ship binaries with zero embedded identity.
-
-### Trigger
-
-Push a semver tag, the workflow does the rest:
+Useful for batch triage, headless boxes, and unattended hunts. Works the
+same whether you launched it from source or from the bundled executable
+(swap `python main.py` for `Trailmark.exe`).
 
 ```bash
-git tag -a v1.0.0 -m "Trailmark 1.0.0"
-git push origin v1.0.0
+python main.py --scan "D:/Triage/C/Users" --export csv  --output triage.csv
+python main.py --scan "D:/Triage"          --export html --output report.html --hash
+python main.py --scan "D:/Triage" --debug   # also prints a JSON sample of the first 5 rows
 ```
 
-You can also run it manually from the *Actions* tab via `workflow_dispatch`
-for a smoke build that does not publish a release.
-
-### What the pipeline guarantees
-
-| Concern                                                | How it's enforced                                                                                                                                              |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No author / company / product / copyright PE strings   | `build.spec` does **not** pass a `version=` argument to `EXE()`, so PyInstaller omits the entire `VS_VERSION_INFO` resource.                                  |
-| No embedded user-profile path                          | Source is `robocopy`'d into `C:\build\trailmark` before PyInstaller runs. Any encoded path in the artifact therefore starts with `C:\build\` only.            |
-| No virtualenv / pip cache leakage                      | `pip install --no-cache-dir`, `PYTHONDONTWRITEBYTECODE=1`, runner is ephemeral.                                                                                |
-| No IDE metadata (`.vscode`, `.idea`, `.cursor`, ...)   | Excluded by `.gitignore` and re-excluded by `robocopy /XD` at stage time.                                                                                      |
-| No host / runner identity                              | Workflow asserts the OS username is one of `runneradmin / Administrator / SYSTEM` and aborts otherwise.                                                        |
-| Reproducible build time                                | `SOURCE_DATE_EPOCH=1704067200` (2024-01-01 UTC) + pinned `PYTHONHASHSEED=0` + pinned `PYTHONUTF8=1` + pinned Python `3.12.7`. PyInstaller honors these.        |
-| No debug symbols                                       | `strip=True` and `debug=False` in the spec; no `--debug` flag passed.                                                                                          |
-| No UPX packing (which trips EDR)                       | `upx=False` in the spec.                                                                                                                                        |
-| Per-release SHA256 published                           | The workflow computes the hash, writes `Trailmark.exe.sha256`, prints it to the workflow log, and pins it into the GitHub Release notes.                       |
-| Automated post-build audit                             | `ci/check_clean_binary.py` greps the produced binary for `C:\Users\`, `.venv`, `.idea`, `runneradmin`, `fv-az*` hostnames, `@users.noreply.github.com`, etc. Build fails if any pattern matches. |
-
-### Output
-
-Each successful release publishes two assets on the GitHub Release page:
-
-- `Trailmark.exe`
-- `Trailmark.exe.sha256`
-
-Verify after download:
-
-```powershell
-(Get-FileHash -Algorithm SHA256 .\Trailmark.exe).Hash.ToLower()
-# compare to the value printed in the release notes
-```
-
-### Verifying a downloaded binary has zero metadata
-
-```powershell
-$exe = '.\Trailmark.exe'
-$vi  = (Get-Item $exe).VersionInfo
-$vi  | Format-List CompanyName, FileDescription, FileVersion,
-                    InternalName, LegalCopyright, OriginalFilename,
-                    ProductName, ProductVersion
-# All of the above should be blank.
-```
+| Flag       | Purpose                                                              |
+| ---------- | -------------------------------------------------------------------- |
+| `--scan`   | Root directory to walk for browser artifacts. Required for CLI mode. |
+| `--export` | `csv`, `json`, or `html`. Omit to just print a 5-row JSON sample.    |
+| `--output` | Explicit output path. Defaults to `./trailmark_export.<ext>`.        |
+| `--hash`   | Compute SHA256 of every discovered file (slower; useful for CoC).    |
+| `--debug`  | Verbose logging.                                                     |
 
 ---
 
@@ -230,7 +172,8 @@ directory is read-only. Open the folder via **Tools -> Open Log Folder**.
 
 The last opened directory, suspicious keyword list, window geometry, search
 flags, and other preferences are stored at
-`%APPDATA%\Trailmark\config.json`.
+`%APPDATA%\Trailmark\config.json` on Windows, or
+`~/.config/trailmark/config.json` on Linux/macOS.
 
 ---
 

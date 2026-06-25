@@ -6,8 +6,7 @@ name: Release
 #
 # Design goals:
 #   * The build never runs on a developer's workstation. Only GitHub-hosted
-#     ephemeral Windows runners (anonymous, no persistent identity) produce
-#     release artifacts.
+#     ephemeral Windows runner.
 #   * The source is staged into a neutral path (C:\build\trailmark) before
 #     PyInstaller is invoked, so the encoded paths inside the .exe never
 #     contain a user profile name.
