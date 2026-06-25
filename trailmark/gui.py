@@ -77,7 +77,14 @@ from PyQt6.QtWidgets import (
 from .config import AppConfig, DEFAULT_SUSPICIOUS_KEYWORDS
 from .exporter import export_csv, export_html, export_json
 from .logging_setup import get_logger
-from .parser import HistoryRecord, ParseResult, cleanup_orphaned_temp_dirs
+from .parser import (
+    EVENT_DOWNLOAD,
+    EVENT_FILE,
+    EVENT_HISTORY,
+    HistoryRecord,
+    ParseResult,
+    cleanup_orphaned_temp_dirs,
+)
 from .scanner import HistoryArtifact, compute_sha256, inspect_file, scan_directory
 
 _log = get_logger(__name__)
@@ -202,18 +209,54 @@ class HashWorker(QThread):
 # Models
 # ---------------------------------------------------------------------------
 
+def _format_bytes(value: int) -> str:
+    """Return a short human-friendly byte count (e.g. ``12.4 MB``)."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return ""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while n >= 1024 and idx < len(units) - 1:
+        n /= 1024
+        idx += 1
+    if idx == 0:
+        return f"{int(n)} {units[idx]}"
+    return f"{n:.2f} {units[idx]}"
+
+
 class HistoryTableModel(QAbstractTableModel):
     """High-performance model backed by an in-memory list of records."""
 
     COLUMNS = [
         ("Username", "username"),
         ("Browser", "browser"),
+        ("Profile", "profile"),
+        ("Event", "event_type"),
+        ("Visit Type", "visit_type"),
         ("URL", "url"),
         ("Title", "title"),
         ("Visit Count", "visit_count"),
+        ("Download Target", "download_target"),
+        ("Size", "download_total_bytes"),
         ("Last Visit (UTC)", "last_visit"),
         ("Source File", "source_file"),
     ]
+
+    COL_USERNAME = 0
+    COL_BROWSER = 1
+    COL_PROFILE = 2
+    COL_EVENT = 3
+    COL_VISIT_TYPE = 4
+    COL_URL = 5
+    COL_TITLE = 6
+    COL_VISIT_COUNT = 7
+    COL_DOWNLOAD_TARGET = 8
+    COL_SIZE = 9
+    COL_LAST_VISIT = 10
+    COL_SOURCE = 11
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -275,7 +318,7 @@ class HistoryTableModel(QAbstractTableModel):
     def is_suspicious(self, record: HistoryRecord) -> bool:
         if not self._suspicious_re:
             return False
-        haystack = f"{record.url}\n{record.title}"
+        haystack = f"{record.url}\n{record.title}\n{record.download_target}"
         return bool(self._suspicious_re.search(haystack))
 
     def record_at(self, row: int) -> Optional[HistoryRecord]:
@@ -320,14 +363,37 @@ class HistoryTableModel(QAbstractTableModel):
         if role == Qt.ItemDataRole.ForegroundRole and self._highlight_enabled and self.is_suspicious(record):
             return QBrush(QColor(255, 200, 200))
 
-        if role == Qt.ItemDataRole.FontRole and col == 2:
+        if role == Qt.ItemDataRole.FontRole and col in (self.COL_URL, self.COL_DOWNLOAD_TARGET):
             font = QFont()
             font.setFamily("Consolas, 'Cascadia Mono', monospace")
             return font
 
-        if role == Qt.ItemDataRole.TextAlignmentRole and col == 4:
+        if role == Qt.ItemDataRole.TextAlignmentRole and col in (self.COL_VISIT_COUNT, self.COL_SIZE):
             return Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
         return None
+
+    def filter_value(self, record: HistoryRecord, col: int) -> str:
+        """Return the raw, untruncated value used for include/exclude matching.
+
+        The string returned here is what gets stored in the proxy's per-column
+        include / exclude sets and what shows up in the active-filter chip
+        strip, so we keep it identical to the displayed cell value for the
+        columns where formatting matters (event tag is uppercase, byte counts
+        are stored as the raw integer string for stable equality).
+        """
+        attr = self.COLUMNS[col][1]
+        if attr == "last_visit":
+            if record.last_visit is None:
+                return ""
+            dt = record.last_visit
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if attr == "download_total_bytes":
+            return str(record.download_total_bytes or "")
+        if attr == "event_type":
+            return (record.event_type or "").upper()
+        return str(getattr(record, attr, "") or "")
 
     # -- Helpers ------------------------------------------------------------
 
@@ -340,8 +406,14 @@ class HistoryTableModel(QAbstractTableModel):
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
             return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if attr == "download_total_bytes":
+            if not record.download_total_bytes:
+                return ""
+            return _format_bytes(record.download_total_bytes)
+        if attr == "event_type":
+            return (record.event_type or "").upper()
         value = getattr(record, attr, "")
-        if attr in {"url", "title", "source_file"} and not for_tooltip:
+        if attr in {"url", "title", "source_file", "download_target"} and not for_tooltip:
             return _truncate(str(value), 160)
         return str(value)
 
@@ -349,6 +421,8 @@ class HistoryTableModel(QAbstractTableModel):
         attr = self.COLUMNS[col][1]
         if attr == "visit_count":
             return record.visit_count
+        if attr == "download_total_bytes":
+            return record.download_total_bytes or 0
         if attr == "last_visit":
             if record.last_visit is None:
                 return datetime.min.replace(tzinfo=timezone.utc)
@@ -360,7 +434,9 @@ class HistoryTableModel(QAbstractTableModel):
 
 
 class RecordFilterProxy(QSortFilterProxyModel):
-    """Filter records by free text or regex across all columns."""
+    """Filter records by free text / regex, by event type, and per-column include/exclude sets."""
+
+    filters_changed = pyqtSignal()
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -370,7 +446,11 @@ class RecordFilterProxy(QSortFilterProxyModel):
         self._regex: Optional[QRegularExpression] = None
         self._browser_filter = ""
         self._user_filter = ""
+        self._event_filter = ""  # "" / "history" / "download" / "file"
         self._only_suspicious = False
+        # Per-column include / exclude value sets keyed by source-model column.
+        self._col_include: dict = {}
+        self._col_exclude: dict = {}
         self.setSortRole(Qt.ItemDataRole.UserRole)
         self.setDynamicSortFilter(True)
 
@@ -394,9 +474,71 @@ class RecordFilterProxy(QSortFilterProxyModel):
         self._user_filter = user or ""
         self.invalidateFilter()
 
+    def set_event_filter(self, event: str) -> None:
+        self._event_filter = (event or "").lower()
+        self.invalidateFilter()
+        self.filters_changed.emit()
+
     def set_only_suspicious(self, enabled: bool) -> None:
         self._only_suspicious = bool(enabled)
         self.invalidateFilter()
+
+    # -- Per-column include / exclude --------------------------------------
+
+    def add_column_include(self, col: int, value: str) -> None:
+        self._col_include.setdefault(col, set()).add(str(value))
+        self._col_exclude.get(col, set()).discard(str(value))
+        self.invalidateFilter()
+        self.filters_changed.emit()
+
+    def add_column_exclude(self, col: int, value: str) -> None:
+        self._col_exclude.setdefault(col, set()).add(str(value))
+        self._col_include.get(col, set()).discard(str(value))
+        self.invalidateFilter()
+        self.filters_changed.emit()
+
+    def remove_column_value(self, col: int, value: str, *, kind: str) -> None:
+        bucket = self._col_include if kind == "include" else self._col_exclude
+        values = bucket.get(col)
+        if not values:
+            return
+        values.discard(str(value))
+        if not values:
+            bucket.pop(col, None)
+        self.invalidateFilter()
+        self.filters_changed.emit()
+
+    def clear_column_filters(self, col: Optional[int] = None) -> None:
+        if col is None:
+            self._col_include.clear()
+            self._col_exclude.clear()
+        else:
+            self._col_include.pop(col, None)
+            self._col_exclude.pop(col, None)
+        self.invalidateFilter()
+        self.filters_changed.emit()
+
+    def column_includes(self, col: int) -> set:
+        return set(self._col_include.get(col, set()))
+
+    def column_excludes(self, col: int) -> set:
+        return set(self._col_exclude.get(col, set()))
+
+    def active_column_filters(self) -> List[tuple]:
+        """Return ``[(col, kind, value), ...]`` for every active per-column filter."""
+        out: List[tuple] = []
+        for col, values in self._col_include.items():
+            for value in sorted(values):
+                out.append((col, "include", value))
+        for col, values in self._col_exclude.items():
+            for value in sorted(values):
+                out.append((col, "exclude", value))
+        return out
+
+    def has_any_column_filter(self) -> bool:
+        return bool(self._col_include or self._col_exclude)
+
+    # -- Acceptance ---------------------------------------------------------
 
     def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:  # noqa: D401
         model = self.sourceModel()
@@ -410,8 +552,23 @@ class RecordFilterProxy(QSortFilterProxyModel):
             return False
         if self._user_filter and record.username != self._user_filter:
             return False
+        if self._event_filter and (record.event_type or "").lower() != self._event_filter:
+            return False
         if self._only_suspicious and not model.is_suspicious(record):
             return False
+
+        for col, include_set in self._col_include.items():
+            if not include_set:
+                continue
+            value = model.filter_value(record, col)
+            if value not in include_set:
+                return False
+        for col, exclude_set in self._col_exclude.items():
+            if not exclude_set:
+                continue
+            value = model.filter_value(record, col)
+            if value in exclude_set:
+                return False
 
         if not self._needle:
             return True
@@ -421,6 +578,8 @@ class RecordFilterProxy(QSortFilterProxyModel):
             record.browser,
             record.url,
             record.title,
+            record.download_target,
+            record.visit_type,
             str(record.visit_count),
             record.last_visit.isoformat() if record.last_visit else "",
             record.source_file,
@@ -838,6 +997,16 @@ class MainWindow(QMainWindow):
         self._user_filter.currentIndexChanged.connect(self._on_user_filter_changed)
         toolbar.addWidget(self._user_filter)
 
+        toolbar.addWidget(QLabel(" Event: "))
+        self._event_filter = QComboBox()
+        self._event_filter.setMinimumWidth(120)
+        self._event_filter.addItem("All", "")
+        self._event_filter.addItem("History only", EVENT_HISTORY)
+        self._event_filter.addItem("Downloads only", EVENT_DOWNLOAD)
+        self._event_filter.addItem("File artifacts only", EVENT_FILE)
+        self._event_filter.currentIndexChanged.connect(self._on_event_filter_changed)
+        toolbar.addWidget(self._event_filter)
+
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" Search: "))
         self._search_input = QLineEdit()
@@ -926,6 +1095,13 @@ class MainWindow(QMainWindow):
         rp_label.setStyleSheet("font-weight: 600; color: #fff; padding: 4px 2px;")
         rp_layout.addWidget(rp_label)
 
+        self._filter_strip = QWidget()
+        self._filter_strip_layout = QHBoxLayout(self._filter_strip)
+        self._filter_strip_layout.setContentsMargins(2, 2, 2, 2)
+        self._filter_strip_layout.setSpacing(6)
+        self._filter_strip.setVisible(False)
+        rp_layout.addWidget(self._filter_strip)
+
         self._record_table = QTableView()
         self._record_table.setModel(self._proxy)
         self._record_table.setSortingEnabled(True)
@@ -937,11 +1113,16 @@ class MainWindow(QMainWindow):
         rh = self._record_table.horizontalHeader()
         rh.setStretchLastSection(True)
         rh.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        rh.setSortIndicator(5, Qt.SortOrder.DescendingOrder)
+        rh.setSortIndicator(HistoryTableModel.COL_LAST_VISIT, Qt.SortOrder.DescendingOrder)
+        rh.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        rh.customContextMenuRequested.connect(self._on_header_context_menu)
         self._record_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._record_table.customContextMenuRequested.connect(self._on_record_context_menu)
         self._record_table.doubleClicked.connect(self._on_record_double_clicked)
+        self._proxy.filters_changed.connect(self._refresh_filter_strip)
         rp_layout.addWidget(self._record_table)
+
+        self._configure_record_columns()
 
         # Quick stats row underneath records
         self._stats_label = QLabel("")
@@ -1334,15 +1515,83 @@ class MainWindow(QMainWindow):
         if not records:
             return
 
+        source_col = idx.column()
+        source_row_idx = self._proxy.mapToSource(idx)
+        cell_record = self._record_model.record_at(source_row_idx.row())
+        cell_value = (
+            self._record_model.filter_value(cell_record, source_col)
+            if cell_record is not None
+            else ""
+        )
+        col_label = HistoryTableModel.COLUMNS[source_col][0]
+
         menu = QMenu(self)
+
+        if cell_value:
+            preview = _truncate(cell_value, 60)
+            filter_in = menu.addAction(f"Filter {col_label} = \"{preview}\"")
+            filter_in.triggered.connect(lambda: self._proxy.add_column_include(source_col, cell_value))
+            filter_out = menu.addAction(f"Exclude {col_label} = \"{preview}\"")
+            filter_out.triggered.connect(lambda: self._proxy.add_column_exclude(source_col, cell_value))
+        else:
+            empty_in = menu.addAction(f"Filter to rows where {col_label} is empty")
+            empty_in.triggered.connect(lambda: self._proxy.add_column_include(source_col, ""))
+            empty_out = menu.addAction(f"Exclude rows where {col_label} is empty")
+            empty_out.triggered.connect(lambda: self._proxy.add_column_exclude(source_col, ""))
+
+        if (self._proxy.column_includes(source_col)
+                or self._proxy.column_excludes(source_col)):
+            clear_col = menu.addAction(f"Clear filters on {col_label}")
+            clear_col.triggered.connect(lambda: self._proxy.clear_column_filters(source_col))
+        if self._proxy.has_any_column_filter():
+            clear_all = menu.addAction("Clear all column filters")
+            clear_all.triggered.connect(lambda: self._proxy.clear_column_filters(None))
+
+        menu.addSeparator()
+        menu.addAction("Copy Cell", lambda: QGuiApplication.clipboard().setText(cell_value))
         menu.addAction("Copy URL", lambda: self._copy_field(records, "url"))
         menu.addAction("Copy Title", lambda: self._copy_field(records, "title"))
+        if any(r.is_download for r in records):
+            menu.addAction("Copy Download Target", lambda: self._copy_field(records, "download_target"))
         menu.addAction("Copy Row", lambda: self._copy_rows(records))
         menu.addAction("Copy Row as JSON", lambda: self._copy_rows_json(records))
         menu.addSeparator()
         menu.addAction("Open URL in Browser", lambda: self._open_urls(records))
         menu.addAction("Open Source File Location", lambda: self._open_in_explorer(Path(records[0].source_file)))
+        if any(r.is_download and r.download_target for r in records):
+            menu.addAction(
+                "Open Download Location",
+                lambda: self._open_download_targets(records),
+            )
         menu.exec(self._record_table.viewport().mapToGlobal(pos))
+
+    def _on_header_context_menu(self, pos) -> None:
+        header = self._record_table.horizontalHeader()
+        section = header.logicalIndexAt(pos)
+        if section < 0 or section >= len(HistoryTableModel.COLUMNS):
+            return
+        col_label = HistoryTableModel.COLUMNS[section][0]
+        includes = self._proxy.column_includes(section)
+        excludes = self._proxy.column_excludes(section)
+
+        menu = QMenu(self)
+        if includes or excludes:
+            menu.addAction(
+                f"Clear filters on {col_label}",
+                lambda: self._proxy.clear_column_filters(section),
+            )
+        if self._proxy.has_any_column_filter():
+            menu.addAction(
+                "Clear all column filters",
+                lambda: self._proxy.clear_column_filters(None),
+            )
+
+        sort_asc = menu.addAction(f"Sort {col_label} ascending")
+        sort_asc.triggered.connect(lambda: self._record_table.sortByColumn(section, Qt.SortOrder.AscendingOrder))
+        sort_desc = menu.addAction(f"Sort {col_label} descending")
+        sort_desc.triggered.connect(lambda: self._record_table.sortByColumn(section, Qt.SortOrder.DescendingOrder))
+
+        menu.exec(header.mapToGlobal(pos))
 
     def _on_record_double_clicked(self, idx) -> None:
         records = self._selected_records()
@@ -1413,11 +1662,120 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, APP_NAME, f"Failed to open location: {exc}")
 
+    def _open_download_targets(self, records: Sequence[HistoryRecord]) -> None:
+        """Open the folder containing each selected download (best-effort).
+
+        Many triaged downloads will not be present on the analyst's machine -
+        we just open the parent directory when it exists and otherwise show a
+        short message so the analyst can browse the path manually.
+        """
+        missing: List[str] = []
+        for record in records:
+            if not (record.is_download and record.download_target):
+                continue
+            target = record.download_target
+            try:
+                target_path = Path(target.replace("file:///", "").replace("file://", ""))
+            except Exception:  # noqa: BLE001
+                missing.append(target)
+                continue
+            if target_path.exists():
+                self._open_in_explorer(target_path)
+            else:
+                missing.append(target)
+        if missing:
+            sample = "\n".join(missing[:5])
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "The following download targets are not present on this system "
+                f"(showing up to 5 of {len(missing)}):\n\n{sample}",
+            )
+
+    def _configure_record_columns(self) -> None:
+        """Apply sensible default widths so the wider record table stays readable."""
+        widths = {
+            HistoryTableModel.COL_USERNAME: 110,
+            HistoryTableModel.COL_BROWSER: 90,
+            HistoryTableModel.COL_PROFILE: 90,
+            HistoryTableModel.COL_EVENT: 90,
+            HistoryTableModel.COL_VISIT_TYPE: 110,
+            HistoryTableModel.COL_URL: 360,
+            HistoryTableModel.COL_TITLE: 240,
+            HistoryTableModel.COL_VISIT_COUNT: 70,
+            HistoryTableModel.COL_DOWNLOAD_TARGET: 260,
+            HistoryTableModel.COL_SIZE: 90,
+            HistoryTableModel.COL_LAST_VISIT: 150,
+            HistoryTableModel.COL_SOURCE: 320,
+        }
+        for col, width in widths.items():
+            self._record_table.setColumnWidth(col, width)
+
     def _refresh_filters(self) -> None:
         browsers = sorted({a.browser for a in self._artifact_model.all_artifacts()})
         users = sorted({a.username for a in self._artifact_model.all_artifacts()})
         self._refresh_combo(self._browser_filter, browsers)
         self._refresh_combo(self._user_filter, users)
+        self._update_stats_label()
+
+    def _refresh_filter_strip(self) -> None:
+        """Rebuild the active-filter chip strip above the records table."""
+        layout = self._filter_strip_layout
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+
+        filters = self._proxy.active_column_filters()
+        if not filters:
+            self._filter_strip.setVisible(False)
+            return
+
+        prefix = QLabel("Active filters:")
+        prefix.setStyleSheet("color: #8a93a4; padding: 0 4px;")
+        layout.addWidget(prefix)
+
+        for col, kind, value in filters:
+            col_label = HistoryTableModel.COLUMNS[col][0]
+            preview = _truncate(value, 60) if value else "(empty)"
+            op = "=" if kind == "include" else "\u2260"
+            chip = QPushButton(f"{col_label} {op} \"{preview}\"  \u2715")
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            color = "#5294e2" if kind == "include" else "#d97777"
+            chip.setStyleSheet(
+                "QPushButton {"
+                f" background-color: {'#1d3a66' if kind == 'include' else '#5a2a2a'};"
+                f" color: #ffffff;"
+                f" border: 1px solid {color};"
+                " border-radius: 10px;"
+                " padding: 2px 10px;"
+                " font-size: 11px;"
+                "}"
+                "QPushButton:hover { background-color: #303846; }"
+            )
+            chip.setToolTip(f"{col_label} {op} {value!r}\nClick to remove this filter.")
+            chip.clicked.connect(
+                lambda _checked=False, c=col, v=value, k=kind: self._proxy.remove_column_value(c, v, kind=k)
+            )
+            layout.addWidget(chip)
+
+        clear_btn = QPushButton("Clear all")
+        clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        clear_btn.setStyleSheet(
+            "QPushButton {"
+            " background-color: #2a3140; color: #d8dee9;"
+            " border: 1px solid #303846; border-radius: 10px;"
+            " padding: 2px 10px; font-size: 11px;"
+            "}"
+            "QPushButton:hover { background-color: #303846; }"
+        )
+        clear_btn.clicked.connect(lambda: self._proxy.clear_column_filters(None))
+        layout.addWidget(clear_btn)
+
+        layout.addStretch(1)
+        self._filter_strip.setVisible(True)
         self._update_stats_label()
 
     @staticmethod
@@ -1442,6 +1800,10 @@ class MainWindow(QMainWindow):
         self._proxy.set_user_filter(self._user_filter.currentData() or "")
         self._update_stats_label()
 
+    def _on_event_filter_changed(self) -> None:
+        self._proxy.set_event_filter(self._event_filter.currentData() or "")
+        self._update_stats_label()
+
     def _on_search_changed(self) -> None:
         self._proxy.set_search(
             self._search_input.text(),
@@ -1458,8 +1820,11 @@ class MainWindow(QMainWindow):
         visible = self._proxy.rowCount()
         total = self._record_model.rowCount()
         suspicious = sum(1 for r in self._record_model.records if self._record_model.is_suspicious(r))
+        downloads = sum(1 for r in self._record_model.records if r.is_download)
         self._stats_label.setText(
-            f"Visible: {visible:,} / {total:,} record(s)  |  Suspicious: {suspicious:,}"
+            f"Visible: {visible:,} / {total:,} record(s)"
+            f"  |  Downloads: {downloads:,}"
+            f"  |  Suspicious: {suspicious:,}"
         )
         self._update_status()
 

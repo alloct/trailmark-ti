@@ -27,11 +27,18 @@ CSV_COLUMNS = [
     "username",
     "browser",
     "profile",
+    "event_type",
     "url",
     "title",
     "visit_count",
     "typed_count",
     "visit_type",
+    "download_target",
+    "download_mime_type",
+    "download_total_bytes",
+    "download_received_bytes",
+    "download_state",
+    "download_referrer",
     "last_visit_utc",
     "source_file",
 ]
@@ -58,11 +65,18 @@ def export_csv(records: Iterable[HistoryRecord], destination: Path) -> Path:
                 "username": record.username,
                 "browser": record.browser,
                 "profile": record.profile,
+                "event_type": record.event_type,
                 "url": record.url,
                 "title": record.title,
                 "visit_count": record.visit_count,
                 "typed_count": record.typed_count,
                 "visit_type": record.visit_type,
+                "download_target": record.download_target,
+                "download_mime_type": record.download_mime_type,
+                "download_total_bytes": record.download_total_bytes,
+                "download_received_bytes": record.download_received_bytes,
+                "download_state": record.download_state,
+                "download_referrer": record.download_referrer,
                 "last_visit_utc": _format_datetime(record.last_visit),
                 "source_file": record.source_file,
             }
@@ -206,6 +220,7 @@ input[type=search] {{
   border: 1px solid var(--border);
 }}
 .tag-suspicious {{ background: rgba(255, 107, 107, 0.18); border-color: var(--danger); color: var(--danger); }}
+.tag-download {{ background: rgba(82, 148, 226, 0.16); border-color: var(--accent); color: var(--accent); }}
 a {{ color: var(--accent); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
 .errors {{ color: var(--warn); }}
@@ -232,13 +247,17 @@ a:hover {{ text-decoration: underline; }}
 <h2>Records</h2>
 <div class="controls">
   <input type="search" id="filter" placeholder="Filter rows... (typing matches any column)">
+  <label class="meta">
+    <input type="checkbox" id="downloads-only"> Downloads only
+  </label>
   <span class="meta" id="row-count"></span>
 </div>
 <table id="records">
 <thead>
 <tr>
-<th>#</th><th>Username</th><th>Browser</th><th>URL</th><th>Title</th>
-<th>Visit Count</th><th>Last Visit (UTC)</th><th>Source File</th>
+<th>#</th><th>Username</th><th>Browser</th><th>Event</th><th>URL</th><th>Title</th>
+<th>Visit Count</th><th>Download Target</th><th>Size</th>
+<th>Last Visit (UTC)</th><th>Source File</th>
 </tr>
 </thead>
 <tbody>
@@ -251,20 +270,24 @@ a:hover {{ text-decoration: underline; }}
 <script>
 (function() {{
   const input = document.getElementById('filter');
+  const downloadsOnly = document.getElementById('downloads-only');
   const rows = Array.from(document.querySelectorAll('#records tbody tr'));
   const counter = document.getElementById('row-count');
   function update() {{
     const term = input.value.toLowerCase();
+    const onlyDl = downloadsOnly && downloadsOnly.checked;
     let visible = 0;
     rows.forEach(row => {{
       const txt = row.textContent.toLowerCase();
-      const match = !term || txt.indexOf(term) !== -1;
+      const isDl = row.dataset.event === 'download';
+      const match = (!term || txt.indexOf(term) !== -1) && (!onlyDl || isDl);
       row.style.display = match ? '' : 'none';
       if (match) visible++;
     }});
     counter.textContent = visible + ' / ' + rows.length + ' rows';
   }}
   input.addEventListener('input', update);
+  if (downloadsOnly) downloadsOnly.addEventListener('change', update);
   update();
 }})();
 </script>
@@ -276,16 +299,39 @@ a:hover {{ text-decoration: underline; }}
 def _build_summary_cards(records: Sequence[HistoryRecord], artifacts: Sequence[HistoryArtifact]) -> str:
     by_browser = Counter(r.browser for r in records)
     by_user = Counter(r.username for r in records)
+    download_count = sum(1 for r in records if r.event_type == "download")
+    download_bytes = sum(int(r.download_total_bytes or 0) for r in records if r.event_type == "download")
 
     cards: List[str] = []
     cards.append(_card("Total Records", f"{len(records):,}"))
     cards.append(_card("Artifacts", f"{len(artifacts):,}"))
     cards.append(_card("Unique Users", f"{len(by_user):,}"))
     cards.append(_card("Unique Browsers", f"{len(by_browser):,}"))
+    cards.append(_card("Downloads", f"{download_count:,}"))
+    if download_bytes:
+        cards.append(_card("Download Bytes", _format_size(download_bytes)))
 
     for browser, count in by_browser.most_common(4):
         cards.append(_card(html.escape(browser), f"{count:,}"))
     return "\n".join(cards)
+
+
+def _format_size(n: int) -> str:
+    """Return a short human-friendly byte count (e.g. ``12.4 MB``)."""
+    try:
+        value = float(n)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    units = ["B", "KB", "MB", "GB", "TB"]
+    idx = 0
+    while value >= 1024 and idx < len(units) - 1:
+        value /= 1024
+        idx += 1
+    if idx == 0:
+        return f"{int(value)} {units[idx]}"
+    return f"{value:.2f} {units[idx]}"
 
 
 def _card(label: str, value: str) -> str:
@@ -372,19 +418,48 @@ def export_html(
     rows_html: List[str] = []
     for index, record in enumerate(records_list, start=1):
         suspicious = _row_is_suspicious(record, keywords)
-        cls = ' class="suspicious"' if suspicious else ""
+        classes = []
+        if suspicious:
+            classes.append("suspicious")
+        if record.event_type == "download":
+            classes.append("download")
+        cls = f' class="{" ".join(classes)}"' if classes else ""
         url_link = (
             f'<a href="{html.escape(record.url, quote=True)}" target="_blank" rel="noopener noreferrer">'
             f"{html.escape(_truncate(record.url, 120))}</a>"
+            if record.url
+            else ""
         )
+        event_label = (record.event_type or "").upper() or "-"
+        event_tag = (
+            f'<span class="tag tag-download">{html.escape(event_label)}</span>'
+            if record.event_type == "download"
+            else f'<span class="tag">{html.escape(event_label)}</span>'
+        )
+        target = html.escape(_truncate(record.download_target or "", 120))
+        if record.download_state:
+            target = (
+                f"{target}<br><span class='meta'>state: "
+                f"{html.escape(record.download_state)}"
+                + (
+                    f"  &middot;  mime: {html.escape(record.download_mime_type)}"
+                    if record.download_mime_type
+                    else ""
+                )
+                + "</span>"
+            )
+        size = _format_size(record.download_total_bytes) if record.download_total_bytes else ""
         rows_html.append(
-            f"<tr{cls}>"
+            f"<tr{cls} data-event=\"{html.escape(record.event_type or '')}\">"
             f"<td>{index}</td>"
             f"<td>{html.escape(record.username)}</td>"
             f"<td>{html.escape(record.browser)}</td>"
+            f"<td>{event_tag}</td>"
             f"<td>{url_link}</td>"
             f"<td>{html.escape(_truncate(record.title, 120))}</td>"
             f"<td>{record.visit_count}</td>"
+            f"<td>{target}</td>"
+            f"<td>{html.escape(size)}</td>"
             f"<td>{_format_datetime(record.last_visit)}</td>"
             f"<td>{html.escape(record.source_file)}</td>"
             "</tr>"
@@ -399,7 +474,7 @@ def export_html(
         error_count=error_count,
         summary_cards=_build_summary_cards(records_list, artifacts_list),
         artifact_section=_build_artifact_section(artifacts_list, parse_results_list),
-        records_rows="\n".join(rows_html) if rows_html else '<tr><td colspan="8">No records.</td></tr>',
+        records_rows="\n".join(rows_html) if rows_html else '<tr><td colspan="11">No records.</td></tr>',
     )
 
     destination.write_text(html_doc, encoding="utf-8")

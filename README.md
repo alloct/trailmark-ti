@@ -22,18 +22,34 @@ DB Browser by hand again.
 - **Read-only, evidence-safe** parsing - SQLite files (and their WAL/SHM
   sidecars) are copied to a per-scan temp directory and opened with
   `mode=ro&immutable=1`.
-- **Automatic user + browser detection** from path layout (`AppData` on
-  Windows, `Library` on macOS) plus profile extraction (`Default`,
-  `Profile 2`, ...).
+- **History + Download events in one view** - the Chromium `downloads` /
+  `downloads_url_chains` tables and the Firefox `moz_annos`
+  download-annotation rows are parsed alongside visits, with the source URL,
+  destination path, MIME type, size, and state captured on every record. An
+  **Event** filter (`All / History only / Downloads only / File artifacts
+  only`) and a dedicated **Download Target** + **Size** column make it easy
+  to pivot between the two.
+- **Per-column quick filters** - right-click any cell to *Filter to* or
+  *Exclude* that value. Active filters appear as removable chips above the
+  records table. Header right-click clears or sorts the column.
+- **Conservative user attribution** - the user that owns an artifact is read
+  from its canonical profile layout (`...\Users\<name>\AppData\...` on
+  Windows, `/Users/<name>/Library/...` on macOS). If that layout is absent
+  (e.g. an analyst stages a triaged `History` file inside their own
+  Downloads folder), the username is reported as `unknown` rather than
+  silently being attributed to the analyst running the tool.
 - **Forensic metadata panel** with file size (MB), `mtime`, `ctime`, and an
   on-demand SHA256 for chain of custody.
 - **Suspicious keyword highlighting** with a curated default list
-  (`pastebin`, `ngrok`, `anydesk`, `lockbit`, `mimikatz`, `redline`, ...).
+  (`pastebin`, `ngrok`, `anydesk`, `lockbit`, `mimikatz`, `redline`, ...) -
+  matched against URL, title, and download target so suspicious filenames
+  light up too.
 - **Search & filter bar** with optional regex and case-sensitive modes plus
-  per-browser and per-user filters.
+  per-browser, per-user, and per-event filters.
 - **Background worker threads** so the UI never freezes on large collections.
 - **Export** filtered or full result sets to CSV (UTF-8 BOM for Excel
-  compatibility), JSON, or a self-contained dark-themed HTML report.
+  compatibility), JSON, or a self-contained dark-themed HTML report -
+  download fields and an in-report *Downloads only* toggle included.
 - **CLI mode** for headless triage and CI pipelines (`main.py --scan ...`).
 - **Single-file `Trailmark.exe`** built by GitHub Actions on an ephemeral
   runner - no Python install required on the analyst's workstation, and **no

@@ -195,6 +195,13 @@ def _extract_username(path: Path, platform: str) -> str:
 
     On Windows artifacts the username is the segment immediately before
     ``AppData``. On macOS artifacts it sits right before ``Library``.
+
+    We deliberately do NOT fall back to a generic ``Users/<name>`` walk: when
+    an analyst loads a triage file that has been staged somewhere under their
+    own profile (e.g. ``C:\\Users\\analyst\\Downloads\\subject_history``) that
+    fallback would mis-attribute the artifact to the analyst rather than the
+    actual subject. When we cannot prove ownership from the canonical profile
+    layout we surface ``unknown`` and let the analyst label it.
     """
     parts = [p for p in path.parts if p not in ("\\", "/")]
     lowered = [p.lower() for p in parts]
@@ -205,11 +212,6 @@ def _extract_username(path: Path, platform: str) -> str:
             idx = lowered.index(marker)
             if idx > 0:
                 return parts[idx - 1]
-
-    if "users" in lowered:
-        idx = lowered.index("users")
-        if idx + 1 < len(parts):
-            return parts[idx + 1]
 
     return "unknown"
 

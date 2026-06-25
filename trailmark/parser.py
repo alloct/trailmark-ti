@@ -35,9 +35,14 @@ _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COCOA_EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
 
 
+EVENT_HISTORY = "history"
+EVENT_DOWNLOAD = "download"
+EVENT_FILE = "file"
+
+
 @dataclass
 class HistoryRecord:
-    """A single visited URL parsed from a browser database."""
+    """A single visited URL or download parsed from a browser database."""
 
     username: str
     browser: str
@@ -49,7 +54,18 @@ class HistoryRecord:
     profile: str = ""
     visit_type: str = ""
     typed_count: int = 0
+    event_type: str = EVENT_HISTORY
+    download_target: str = ""
+    download_mime_type: str = ""
+    download_total_bytes: int = 0
+    download_received_bytes: int = 0
+    download_state: str = ""
+    download_referrer: str = ""
     extra: dict = field(default_factory=dict)
+
+    @property
+    def is_download(self) -> bool:
+        return self.event_type == EVENT_DOWNLOAD
 
     def to_dict(self) -> dict:
         return {
@@ -63,6 +79,13 @@ class HistoryRecord:
             "profile": self.profile,
             "visit_type": self.visit_type,
             "typed_count": self.typed_count,
+            "event_type": self.event_type,
+            "download_target": self.download_target,
+            "download_mime_type": self.download_mime_type,
+            "download_total_bytes": self.download_total_bytes,
+            "download_received_bytes": self.download_received_bytes,
+            "download_state": self.download_state,
+            "download_referrer": self.download_referrer,
             "extra": dict(self.extra),
         }
 
@@ -192,8 +215,48 @@ _CHROMIUM_VISIT_TYPES = {
 }
 
 
+# Chromium download state codes (chrome/browser/download/download_history.cc).
+_CHROMIUM_DOWNLOAD_STATE = {
+    0: "IN_PROGRESS",
+    1: "COMPLETE",
+    2: "CANCELLED",
+    3: "INTERRUPTED",
+    4: "INTERRUPTED",
+}
+
+# Chromium download danger types.
+_CHROMIUM_DOWNLOAD_DANGER = {
+    0: "NOT_DANGEROUS",
+    1: "DANGEROUS_FILE",
+    2: "DANGEROUS_URL",
+    3: "DANGEROUS_CONTENT",
+    4: "MAYBE_DANGEROUS_CONTENT",
+    5: "UNCOMMON_CONTENT",
+    6: "USER_VALIDATED",
+    7: "DANGEROUS_HOST",
+    8: "POTENTIALLY_UNWANTED",
+    9: "ALLOWLISTED_BY_POLICY",
+    10: "ASYNC_SCANNING",
+    11: "BLOCKED_PASSWORD_PROTECTED",
+    12: "BLOCKED_TOO_LARGE",
+    13: "SENSITIVE_CONTENT_WARNING",
+    14: "SENSITIVE_CONTENT_BLOCK",
+    15: "DEEP_SCANNED_SAFE",
+    16: "DEEP_SCANNED_OPENED_DANGEROUS",
+    17: "PROMPT_FOR_SCANNING",
+    18: "BLOCKED_UNSUPPORTED_FILETYPE",
+    19: "DANGEROUS_ACCOUNT_COMPROMISE",
+}
+
+
 def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
-    """Parse a Chromium-family ``History`` database."""
+    """Parse a Chromium-family ``History`` database.
+
+    Emits one :class:`HistoryRecord` per row in the ``urls`` table plus one
+    additional record per row in the ``downloads`` table (when present), so
+    analysts can filter for either history visits or download events from the
+    same merged view.
+    """
     result = ParseResult(artifact=artifact)
     with _copy_to_temp(artifact.path) as tmp_db:
         try:
@@ -253,8 +316,15 @@ def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
                     profile=artifact.profile,
                     visit_type=transition_map.get(row["url_id"], ""),
                     typed_count=int(row["typed_count"] or 0),
+                    event_type=EVENT_HISTORY,
                 )
                 result.records.append(record)
+
+            if _table_exists(conn, "downloads"):
+                try:
+                    result.records.extend(_parse_chromium_downloads(conn, artifact))
+                except sqlite3.DatabaseError as exc:
+                    _log.debug("Could not read downloads table for %s: %s", artifact.path, exc)
         except sqlite3.DatabaseError as exc:
             result.error = f"Database error: {exc}"
         finally:
@@ -264,6 +334,123 @@ def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
                 pass
 
     return result
+
+
+def _parse_chromium_downloads(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+) -> List[HistoryRecord]:
+    """Return ``DOWNLOAD`` records for every row in the Chromium ``downloads`` table.
+
+    The download's original source URL is taken from
+    ``downloads_url_chains`` when available (it preserves any redirect chain),
+    otherwise from ``downloads.tab_url`` / ``referrer``.
+    """
+    has_chains = _table_exists(conn, "downloads_url_chains")
+    available_columns = _column_set(conn, "downloads")
+    select_cols = []
+    optional_columns = (
+        "id", "guid", "current_path", "target_path", "start_time", "end_time",
+        "received_bytes", "total_bytes", "state", "danger_type",
+        "interrupt_reason", "opened", "referrer", "tab_url", "tab_referrer_url",
+        "site_url", "mime_type", "original_mime_type", "last_modified",
+        "etag", "by_ext_id", "by_ext_name", "hash",
+    )
+    for col in optional_columns:
+        if col in available_columns:
+            select_cols.append(col)
+    if not select_cols:
+        return []
+
+    query = f"SELECT {', '.join(select_cols)} FROM downloads ORDER BY start_time DESC"
+    cur = conn.execute(query)
+
+    chain_map: dict = {}
+    if has_chains:
+        try:
+            ccur = conn.execute(
+                "SELECT id, chain_index, url FROM downloads_url_chains "
+                "ORDER BY id, chain_index"
+            )
+            for crow in ccur.fetchall():
+                chain_map.setdefault(crow["id"], []).append(crow["url"])
+        except sqlite3.DatabaseError as exc:
+            _log.debug("downloads_url_chains read failed: %s", exc)
+
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        row_keys = row.keys()
+
+        def _get(name, default=""):
+            return row[name] if name in row_keys else default
+
+        chain = chain_map.get(_get("id"), [])
+        source_url = chain[0] if chain else (_get("tab_url") or _get("referrer") or _get("site_url") or "")
+        target_path = _get("target_path") or _get("current_path") or ""
+        filename = ""
+        if target_path:
+            filename = target_path.replace("\\", "/").rsplit("/", 1)[-1]
+
+        state_code = _get("state", None)
+        state_label = (
+            _CHROMIUM_DOWNLOAD_STATE.get(int(state_code), f"STATE({state_code})")
+            if state_code is not None
+            else ""
+        )
+        danger_code = _get("danger_type", None)
+        danger_label = (
+            _CHROMIUM_DOWNLOAD_DANGER.get(int(danger_code), f"DANGER({danger_code})")
+            if danger_code is not None
+            else ""
+        )
+        start_time = webkit_to_datetime(_get("start_time", None))
+        end_time = webkit_to_datetime(_get("end_time", None))
+
+        extra = {}
+        for key in ("guid", "interrupt_reason", "opened", "original_mime_type",
+                    "last_modified", "etag", "by_ext_id", "by_ext_name", "hash",
+                    "tab_referrer_url", "site_url"):
+            value = _get(key, "")
+            if value:
+                extra[key] = value
+        if chain and len(chain) > 1:
+            extra["redirect_chain"] = chain
+        if danger_label:
+            extra["danger_type"] = danger_label
+        if end_time:
+            extra["end_time_utc"] = end_time.isoformat()
+
+        record = HistoryRecord(
+            username=artifact.username,
+            browser=artifact.browser,
+            url=source_url or "",
+            title=filename or target_path,
+            visit_count=0,
+            last_visit=start_time or end_time,
+            source_file=str(artifact.path),
+            profile=artifact.profile,
+            visit_type="DOWNLOAD",
+            typed_count=0,
+            event_type=EVENT_DOWNLOAD,
+            download_target=target_path,
+            download_mime_type=str(_get("mime_type", "") or ""),
+            download_total_bytes=int(_get("total_bytes", 0) or 0),
+            download_received_bytes=int(_get("received_bytes", 0) or 0),
+            download_state=state_label,
+            download_referrer=str(_get("referrer", "") or ""),
+            extra=extra,
+        )
+        records.append(record)
+    return records
+
+
+def _column_set(conn: sqlite3.Connection, table: str) -> set:
+    """Return the set of column names defined on ``table``."""
+    try:
+        cur = conn.execute(f"PRAGMA table_info({table})")
+        return {row["name"] for row in cur.fetchall()}
+    except sqlite3.DatabaseError:
+        return set()
 
 
 # ---------------------------------------------------------------------------
@@ -284,7 +471,7 @@ _FIREFOX_VISIT_TYPES = {
 
 
 def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
-    """Parse a Firefox ``places.sqlite`` database."""
+    """Parse a Firefox ``places.sqlite`` database (incl. download annotations)."""
     result = ParseResult(artifact=artifact)
     with _copy_to_temp(artifact.path) as tmp_db:
         try:
@@ -297,6 +484,8 @@ def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
             if not _table_exists(conn, "moz_places"):
                 result.error = "No 'moz_places' table found - not a Firefox places DB."
                 return result
+
+            download_meta = _collect_firefox_download_metadata(conn)
 
             has_visits = _table_exists(conn, "moz_historyvisits")
             if has_visits:
@@ -339,17 +528,39 @@ def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
             for row in cur.fetchall():
                 visit_type_code = row["last_visit_type"]
                 vt_label = _FIREFOX_VISIT_TYPES.get(visit_type_code, "") if visit_type_code is not None else ""
+                meta = download_meta.get(row["place_id"])
+
+                is_download = meta is not None or visit_type_code == 7
+                event_type = EVENT_DOWNLOAD if is_download else EVENT_HISTORY
+
+                download_target = ""
+                download_total = 0
+                download_state = ""
+                title = (row["title"] or "").strip() or ""
+
+                if meta:
+                    download_target = meta.get("destinationFileURI", "") or meta.get("destinationFileName", "")
+                    download_state = meta.get("state", "")
+                    download_total = int(meta.get("fileSize", 0) or 0)
+                    if download_target and not title:
+                        title = download_target.replace("\\", "/").rsplit("/", 1)[-1]
+
                 record = HistoryRecord(
                     username=artifact.username,
                     browser=artifact.browser,
                     url=row["url"] or "",
-                    title=(row["title"] or "").strip() or "",
+                    title=title,
                     visit_count=int(row["visit_count"] or 0),
                     last_visit=firefox_to_datetime(row["last_visit_date"]),
                     source_file=str(artifact.path),
                     profile=artifact.profile,
-                    visit_type=vt_label,
+                    visit_type="DOWNLOAD" if is_download else vt_label,
                     typed_count=int(row["typed"] or 0),
+                    event_type=event_type,
+                    download_target=download_target,
+                    download_total_bytes=download_total,
+                    download_state=download_state,
+                    extra=dict(meta or {}),
                 )
                 result.records.append(record)
         except sqlite3.DatabaseError as exc:
@@ -361,6 +572,46 @@ def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
                 pass
 
     return result
+
+
+def _collect_firefox_download_metadata(conn: sqlite3.Connection) -> dict:
+    """Return ``{place_id: {key: value, ...}}`` for Firefox download annotations.
+
+    Firefox 26+ writes ``downloads/destinationFileURI`` and
+    ``downloads/metaData`` (a JSON blob with state, fileSize, etc.) into
+    ``moz_annos`` keyed by ``moz_anno_attributes.name``. We tolerate missing
+    tables silently because not every profile has any downloads at all.
+    """
+    if not (_table_exists(conn, "moz_annos") and _table_exists(conn, "moz_anno_attributes")):
+        return {}
+
+    metadata: dict = {}
+    try:
+        cur = conn.execute(
+            "SELECT a.place_id AS place_id, n.name AS name, a.content AS content "
+            "FROM moz_annos a JOIN moz_anno_attributes n ON a.anno_attribute_id = n.id "
+            "WHERE n.name LIKE 'downloads/%'"
+        )
+        for row in cur.fetchall():
+            name = (row["name"] or "").split("/", 1)[-1]
+            entry = metadata.setdefault(row["place_id"], {})
+            content = row["content"]
+            if name == "metaData" and isinstance(content, (str, bytes)):
+                try:
+                    import json as _json
+
+                    text = content.decode("utf-8") if isinstance(content, bytes) else content
+                    parsed = _json.loads(text)
+                    if isinstance(parsed, dict):
+                        for k, v in parsed.items():
+                            entry[k] = v
+                        continue
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            entry[name] = content
+    except sqlite3.DatabaseError as exc:
+        _log.debug("Firefox download annotation read failed: %s", exc)
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +716,7 @@ def parse_folder_artifact(artifact: HistoryArtifact) -> ParseResult:
                 source_file=str(child),
                 profile=artifact.profile,
                 visit_type="FILE_ARTIFACT",
+                event_type=EVENT_FILE,
                 extra={"size": stat.st_size if mtime else 0},
             )
             result.records.append(record)
