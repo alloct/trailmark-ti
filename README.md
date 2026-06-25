@@ -1,6 +1,6 @@
 # Trailmark
 
-> Forensic browser-history viewer for MDR analysts.
+> Forensic browser-history viewer.
 
 Trailmark walks a triage collection or mounted disk image, automatically
 locates every known browser history artifact (Chrome, Edge, Brave, Opera,
@@ -8,9 +8,6 @@ Vivaldi, AVAST Browser, Firefox, Safari, IE/Windows History, RDP Cache),
 parses each SQLite database **read-only**, and merges the records into a
 single sortable, searchable, dark-themed view with suspicious-keyword
 highlighting and CSV / JSON / HTML report export.
-
-It exists so that responders never have to open a user's `History` file in
-DB Browser by hand again.
 
 ---
 
@@ -56,12 +53,12 @@ DB Browser by hand again.
 
 ## Download options
 
-Two ways to run Trailmark - pick whichever fits your workflow.
+Two ways to run Trailmark 
 
-### Option 1: Pre-built Windows binary (recommended for analysts)
+### Option 1: Pre-built Windows binary
 
 Grab the latest `Trailmark.exe` from the
-[Releases page](https://github.com/alloct/trailmark/releases/latest) and
+[Releases page](https://github.com/alloct/trailmark-ti/releases/latest) and
 double-click it. No Python install required.
 
 Each release also ships a `Trailmark.exe.sha256` file. Verify the download:
@@ -73,9 +70,6 @@ Each release also ships a `Trailmark.exe.sha256` file. Verify the download:
 
 ### Option 2: Run from source (Python)
 
-Cross-platform, useful when you want to read or modify the code, run the
-CLI on Linux/macOS, or pull bleeding-edge changes from `main`.
-
 Requirements:
 
 - Python **3.10+** (3.12 recommended)
@@ -84,8 +78,8 @@ Requirements:
   Linux X11/Wayland session - on a headless box use the CLI mode below)
 
 ```bash
-git clone https://github.com/alloct/trailmark.git
-cd trailmark
+git clone https://github.com/alloct/trailmark-ti.git
+cd trailmark-ti
 
 # create + activate a virtual environment
 python -m venv .venv
@@ -177,9 +171,9 @@ flags, and other preferences are stored at
 
 ---
 
-## Forensic safety
+## Forensic Handling
 
-- Source files are **never opened in place** - they are copied (along with
+- Source files are never opened in place - they are copied (along with
   their `-wal` / `-shm` / `-journal` sidecars) into a per-scan UUID-suffixed
   temp directory.
 - SQLite is opened with `mode=ro&immutable=1`. Even an accidental write
