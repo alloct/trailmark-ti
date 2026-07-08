@@ -41,14 +41,19 @@ def get_log_path() -> Path:
 
 
 def setup_logging(level: int = logging.INFO, log_path: Optional[Path] = None) -> Path:
-    """Configure root logging once. Returns the active log file path."""
+    """Configure root logging. Safe to call again to change the level."""
     global _configured
     target = log_path or get_log_path()
 
+    root = logging.getLogger()
     if _configured:
+        # Handlers already installed - just honor the (possibly new) level so
+        # e.g. ``--debug`` works no matter when the first logger was created.
+        root.setLevel(level)
+        for handler in root.handlers:
+            handler.setLevel(level)
         return target
 
-    root = logging.getLogger()
     root.setLevel(level)
 
     for handler in list(root.handlers):
@@ -79,7 +84,11 @@ def setup_logging(level: int = logging.INFO, log_path: Optional[Path] = None) ->
 
 
 def get_logger(name: str) -> logging.Logger:
-    """Return a module-level logger after ensuring logging is set up."""
-    if not _configured:
-        setup_logging()
+    """Return a module-level logger.
+
+    Deliberately does NOT initialize handlers: modules call this at import
+    time, and eagerly configuring here used to lock the log level to INFO
+    before ``main()`` could apply ``--debug``. The entry points call
+    :func:`setup_logging` themselves.
+    """
     return logging.getLogger(name)

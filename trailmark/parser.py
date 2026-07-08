@@ -8,6 +8,7 @@ never lock the source artifact and the source files remain untouched.
 
 from __future__ import annotations
 
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -173,18 +174,27 @@ def _copy_to_temp(source: Path) -> Iterator[Path]:
             pass
 
 
-def _open_readonly(db_path: Path) -> sqlite3.Connection:
-    """Open ``db_path`` in read-only mode via SQLite URI.
+def _open_recovered(db_path: Path) -> sqlite3.Connection:
+    """Open the *temporary copy* at ``db_path``, replaying any hot WAL first.
 
-    Using SQLite's URI form lets us pass ``mode=ro&immutable=1`` so the file
-    cannot be modified even by an accidental write from a query. We rely on
-    :meth:`Path.as_uri` to produce the canonical ``file:///C:/...`` form on
-    Windows (with proper percent-escaping of spaces / unicode).
+    The original evidence file is never opened - only the disposable copy in
+    the temp directory. We deliberately do NOT use ``immutable=1`` here: that
+    flag tells SQLite to ignore ``-wal`` / ``-shm`` sidecars entirely, which
+    silently drops any visits that had not yet been checkpointed into the main
+    database (typically the most recent - and most interesting - activity).
+
+    Instead the copy is opened writable just long enough to checkpoint the WAL
+    into the copy, then the connection is switched to ``query_only`` so parser
+    bugs can never mutate what we read.
     """
-    base_uri = db_path.resolve().as_uri()
-    uri = f"{base_uri}?mode=ro&immutable=1"
-    conn = sqlite3.connect(uri, uri=True, timeout=5)
+    conn = sqlite3.connect(str(db_path), timeout=5)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.DatabaseError as exc:
+        # Not a WAL database / no sidecar present - nothing to recover.
+        _log.debug("WAL checkpoint skipped for %s: %s", db_path, exc)
+    conn.execute("PRAGMA query_only = ON")
     return conn
 
 
@@ -249,18 +259,25 @@ _CHROMIUM_DOWNLOAD_DANGER = {
 }
 
 
+# Transition qualifier bits (components/history/core/browser/history_types.h).
+_CHROMIUM_QUALIFIER_CLIENT_REDIRECT = 0x40000000
+_CHROMIUM_QUALIFIER_SERVER_REDIRECT = 0x80000000
+
+
 def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
     """Parse a Chromium-family ``History`` database.
 
-    Emits one :class:`HistoryRecord` per row in the ``urls`` table plus one
-    additional record per row in the ``downloads`` table (when present), so
-    analysts can filter for either history visits or download events from the
-    same merged view.
+    Emits one :class:`HistoryRecord` **per visit** (from the ``visits`` table
+    joined to ``urls``) so repeated visits, ordering, and redirect chains are
+    preserved. Falls back to one record per URL when the ``visits`` table is
+    missing. Search queries (``keyword_search_terms``) and downloads
+    (``downloads`` / ``downloads_url_chains``) are emitted as additional
+    records in the same merged view.
     """
     result = ParseResult(artifact=artifact)
     with _copy_to_temp(artifact.path) as tmp_db:
         try:
-            conn = _open_readonly(tmp_db)
+            conn = _open_recovered(tmp_db)
         except sqlite3.Error as exc:
             result.error = f"SQLite open failed: {exc}"
             return result
@@ -270,55 +287,21 @@ def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
                 result.error = "No 'urls' table found - file may not be a Chromium History DB."
                 return result
 
-            has_visits = _table_exists(conn, "visits")
-            base_query = """
-                SELECT u.id          AS url_id,
-                       u.url         AS url,
-                       u.title       AS title,
-                       u.visit_count AS visit_count,
-                       u.typed_count AS typed_count,
-                       u.last_visit_time AS last_visit_time
-                FROM urls u
-                ORDER BY u.last_visit_time DESC
-            """
             try:
-                cur = conn.execute(base_query)
+                if _table_exists(conn, "visits"):
+                    result.records.extend(_parse_chromium_visits(conn, artifact))
+                else:
+                    result.records.extend(_parse_chromium_urls_fallback(conn, artifact))
+                    result.note = "No 'visits' table - only per-URL summary rows available."
             except sqlite3.Error as exc:
                 result.error = f"Query failed: {exc}"
                 return result
 
-            transition_map = {}
-            if has_visits:
+            if _table_exists(conn, "keyword_search_terms"):
                 try:
-                    tcur = conn.execute(
-                        "SELECT url, MAX(visit_time) AS latest, transition "
-                        "FROM visits GROUP BY url"
-                    )
-                    for row in tcur.fetchall():
-                        transition = row["transition"]
-                        if transition is None:
-                            continue
-                        core = transition & 0xFF
-                        transition_map[row["url"]] = _CHROMIUM_VISIT_TYPES.get(core, f"OTHER({core})")
-                except sqlite3.Error as exc:
-                    _log.debug("Could not enrich with visits table: %s", exc)
-
-            for row in cur.fetchall():
-                last_visit = webkit_to_datetime(row["last_visit_time"])
-                record = HistoryRecord(
-                    username=artifact.username,
-                    browser=artifact.browser,
-                    url=row["url"] or "",
-                    title=(row["title"] or "").strip(),
-                    visit_count=int(row["visit_count"] or 0),
-                    last_visit=last_visit,
-                    source_file=str(artifact.path),
-                    profile=artifact.profile,
-                    visit_type=transition_map.get(row["url_id"], ""),
-                    typed_count=int(row["typed_count"] or 0),
-                    event_type=EVENT_HISTORY,
-                )
-                result.records.append(record)
+                    result.records.extend(_parse_chromium_search_terms(conn, artifact))
+                except sqlite3.DatabaseError as exc:
+                    _log.debug("Could not read keyword_search_terms for %s: %s", artifact.path, exc)
 
             if _table_exists(conn, "downloads"):
                 try:
@@ -334,6 +317,145 @@ def parse_chromium(artifact: HistoryArtifact) -> ParseResult:
                 pass
 
     return result
+
+
+def _parse_chromium_visits(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+) -> List[HistoryRecord]:
+    """One record per row of ``visits`` joined to ``urls``."""
+    visit_cols = _column_set(conn, "visits")
+    select = [
+        "v.id AS visit_id",
+        "v.visit_time AS visit_time",
+        "v.transition AS transition",
+        "u.url AS url",
+        "u.title AS title",
+        "u.visit_count AS visit_count",
+        "u.typed_count AS typed_count",
+    ]
+    if "from_visit" in visit_cols:
+        select.append("v.from_visit AS from_visit")
+    if "visit_duration" in visit_cols:
+        select.append("v.visit_duration AS visit_duration")
+
+    cur = conn.execute(
+        f"SELECT {', '.join(select)} FROM visits v "
+        "JOIN urls u ON u.id = v.url "
+        "ORDER BY v.visit_time DESC"
+    )
+
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        keys = row.keys()
+        transition = row["transition"]
+        vt_label = ""
+        extra: dict = {"visit_id": row["visit_id"]}
+        if transition is not None:
+            core = int(transition) & 0xFF
+            vt_label = _CHROMIUM_VISIT_TYPES.get(core, f"OTHER({core})")
+            if int(transition) & _CHROMIUM_QUALIFIER_SERVER_REDIRECT:
+                extra["redirect"] = "server"
+            elif int(transition) & _CHROMIUM_QUALIFIER_CLIENT_REDIRECT:
+                extra["redirect"] = "client"
+        if "from_visit" in keys and row["from_visit"]:
+            extra["from_visit"] = row["from_visit"]
+        if "visit_duration" in keys and row["visit_duration"]:
+            extra["visit_duration_s"] = round(int(row["visit_duration"]) / 1_000_000, 2)
+
+        records.append(
+            HistoryRecord(
+                username=artifact.username,
+                browser=artifact.browser,
+                url=row["url"] or "",
+                title=(row["title"] or "").strip(),
+                visit_count=int(row["visit_count"] or 0),
+                last_visit=webkit_to_datetime(row["visit_time"]),
+                source_file=str(artifact.path),
+                profile=artifact.profile,
+                visit_type=vt_label,
+                typed_count=int(row["typed_count"] or 0),
+                event_type=EVENT_HISTORY,
+                extra=extra,
+            )
+        )
+    return records
+
+
+def _parse_chromium_urls_fallback(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+) -> List[HistoryRecord]:
+    """One record per ``urls`` row when the ``visits`` table is absent."""
+    cur = conn.execute(
+        """
+        SELECT u.url         AS url,
+               u.title       AS title,
+               u.visit_count AS visit_count,
+               u.typed_count AS typed_count,
+               u.last_visit_time AS last_visit_time
+        FROM urls u
+        ORDER BY u.last_visit_time DESC
+        """
+    )
+    return [
+        HistoryRecord(
+            username=artifact.username,
+            browser=artifact.browser,
+            url=row["url"] or "",
+            title=(row["title"] or "").strip(),
+            visit_count=int(row["visit_count"] or 0),
+            last_visit=webkit_to_datetime(row["last_visit_time"]),
+            source_file=str(artifact.path),
+            profile=artifact.profile,
+            typed_count=int(row["typed_count"] or 0),
+            event_type=EVENT_HISTORY,
+        )
+        for row in cur.fetchall()
+    ]
+
+
+def _parse_chromium_search_terms(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+) -> List[HistoryRecord]:
+    """One ``SEARCH`` record per ``keyword_search_terms`` row.
+
+    These are the queries the user typed into a search engine's keyword box -
+    extremely high-signal during intrusions (staging tool names, exfil
+    services, "how to disable defender", ...).
+    """
+    cur = conn.execute(
+        """
+        SELECT k.term            AS term,
+               u.url             AS url,
+               u.last_visit_time AS last_visit_time
+        FROM keyword_search_terms k
+        JOIN urls u ON u.id = k.url_id
+        ORDER BY u.last_visit_time DESC
+        """
+    )
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        term = (row["term"] or "").strip()
+        if not term:
+            continue
+        records.append(
+            HistoryRecord(
+                username=artifact.username,
+                browser=artifact.browser,
+                url=row["url"] or "",
+                title=f'Search: "{term}"',
+                visit_count=0,
+                last_visit=webkit_to_datetime(row["last_visit_time"]),
+                source_file=str(artifact.path),
+                profile=artifact.profile,
+                visit_type="SEARCH",
+                event_type=EVENT_HISTORY,
+                extra={"search_term": term},
+            )
+        )
+    return records
 
 
 def _parse_chromium_downloads(
@@ -446,8 +568,13 @@ def _parse_chromium_downloads(
 
 def _column_set(conn: sqlite3.Connection, table: str) -> set:
     """Return the set of column names defined on ``table``."""
+    # Identifier, not a value - it cannot be bound as a parameter. All call
+    # sites pass internal constants, but validate anyway so a future caller
+    # can never turn this into SQL injection.
+    if not re.fullmatch(r"\w+", table):
+        return set()
     try:
-        cur = conn.execute(f"PRAGMA table_info({table})")
+        cur = conn.execute(f'PRAGMA table_info("{table}")')
         return {row["name"] for row in cur.fetchall()}
     except sqlite3.DatabaseError:
         return set()
@@ -471,11 +598,16 @@ _FIREFOX_VISIT_TYPES = {
 
 
 def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
-    """Parse a Firefox ``places.sqlite`` database (incl. download annotations)."""
+    """Parse a Firefox ``places.sqlite`` database (incl. download annotations).
+
+    Emits one record **per visit** (``moz_historyvisits`` joined to
+    ``moz_places``) so repeated visits and ``from_visit`` chains survive.
+    Falls back to per-place summary rows when the visits table is missing.
+    """
     result = ParseResult(artifact=artifact)
     with _copy_to_temp(artifact.path) as tmp_db:
         try:
-            conn = _open_readonly(tmp_db)
+            conn = _open_recovered(tmp_db)
         except sqlite3.Error as exc:
             result.error = f"SQLite open failed: {exc}"
             return result
@@ -487,82 +619,15 @@ def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
 
             download_meta = _collect_firefox_download_metadata(conn)
 
-            has_visits = _table_exists(conn, "moz_historyvisits")
-            if has_visits:
-                query = """
-                    SELECT p.id           AS place_id,
-                           p.url          AS url,
-                           p.title        AS title,
-                           p.visit_count  AS visit_count,
-                           p.last_visit_date AS last_visit_date,
-                           p.typed        AS typed,
-                           (
-                               SELECT visit_type FROM moz_historyvisits
-                               WHERE place_id = p.id
-                               ORDER BY visit_date DESC LIMIT 1
-                           ) AS last_visit_type
-                    FROM moz_places p
-                    WHERE p.url IS NOT NULL
-                    ORDER BY p.last_visit_date DESC
-                """
-            else:
-                query = """
-                    SELECT p.id           AS place_id,
-                           p.url          AS url,
-                           p.title        AS title,
-                           p.visit_count  AS visit_count,
-                           p.last_visit_date AS last_visit_date,
-                           p.typed        AS typed,
-                           NULL           AS last_visit_type
-                    FROM moz_places p
-                    WHERE p.url IS NOT NULL
-                    ORDER BY p.last_visit_date DESC
-                """
-
             try:
-                cur = conn.execute(query)
+                if _table_exists(conn, "moz_historyvisits"):
+                    result.records.extend(_parse_firefox_visits(conn, artifact, download_meta))
+                else:
+                    result.records.extend(_parse_firefox_places_fallback(conn, artifact, download_meta))
+                    result.note = "No 'moz_historyvisits' table - only per-URL summary rows available."
             except sqlite3.Error as exc:
                 result.error = f"Query failed: {exc}"
                 return result
-
-            for row in cur.fetchall():
-                visit_type_code = row["last_visit_type"]
-                vt_label = _FIREFOX_VISIT_TYPES.get(visit_type_code, "") if visit_type_code is not None else ""
-                meta = download_meta.get(row["place_id"])
-
-                is_download = meta is not None or visit_type_code == 7
-                event_type = EVENT_DOWNLOAD if is_download else EVENT_HISTORY
-
-                download_target = ""
-                download_total = 0
-                download_state = ""
-                title = (row["title"] or "").strip() or ""
-
-                if meta:
-                    download_target = meta.get("destinationFileURI", "") or meta.get("destinationFileName", "")
-                    download_state = meta.get("state", "")
-                    download_total = int(meta.get("fileSize", 0) or 0)
-                    if download_target and not title:
-                        title = download_target.replace("\\", "/").rsplit("/", 1)[-1]
-
-                record = HistoryRecord(
-                    username=artifact.username,
-                    browser=artifact.browser,
-                    url=row["url"] or "",
-                    title=title,
-                    visit_count=int(row["visit_count"] or 0),
-                    last_visit=firefox_to_datetime(row["last_visit_date"]),
-                    source_file=str(artifact.path),
-                    profile=artifact.profile,
-                    visit_type="DOWNLOAD" if is_download else vt_label,
-                    typed_count=int(row["typed"] or 0),
-                    event_type=event_type,
-                    download_target=download_target,
-                    download_total_bytes=download_total,
-                    download_state=download_state,
-                    extra=dict(meta or {}),
-                )
-                result.records.append(record)
         except sqlite3.DatabaseError as exc:
             result.error = f"Database error: {exc}"
         finally:
@@ -572,6 +637,142 @@ def parse_firefox(artifact: HistoryArtifact) -> ParseResult:
                 pass
 
     return result
+
+
+def _firefox_download_fields(meta: dict, title: str) -> Tuple[str, str, int, str]:
+    """Return ``(target, state, total_bytes, title)`` from annotation metadata."""
+    target = meta.get("destinationFileURI", "") or meta.get("destinationFileName", "")
+    state = str(meta.get("state", "") or "")
+    total = int(meta.get("fileSize", 0) or 0)
+    if target and not title:
+        title = target.replace("\\", "/").rsplit("/", 1)[-1]
+    return target, state, total, title
+
+
+def _parse_firefox_visits(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+    download_meta: dict,
+) -> List[HistoryRecord]:
+    cur = conn.execute(
+        """
+        SELECT h.id          AS visit_id,
+               h.visit_date  AS visit_date,
+               h.visit_type  AS visit_type,
+               h.from_visit  AS from_visit,
+               p.id          AS place_id,
+               p.url         AS url,
+               p.title       AS title,
+               p.visit_count AS visit_count,
+               p.typed       AS typed
+        FROM moz_historyvisits h
+        JOIN moz_places p ON p.id = h.place_id
+        WHERE p.url IS NOT NULL
+        ORDER BY h.visit_date DESC
+        """
+    )
+
+    # Download annotations are keyed per-place. Attach them to the DOWNLOAD
+    # visit when there is one, otherwise to the first (latest) visit we see.
+    meta_pending = dict(download_meta)
+
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        visit_type_code = row["visit_type"]
+        vt_label = _FIREFOX_VISIT_TYPES.get(visit_type_code, "") if visit_type_code is not None else ""
+        title = (row["title"] or "").strip()
+
+        extra: dict = {"visit_id": row["visit_id"]}
+        if row["from_visit"]:
+            extra["from_visit"] = row["from_visit"]
+
+        meta = None
+        if visit_type_code == 7:
+            meta = download_meta.get(row["place_id"])
+            meta_pending.pop(row["place_id"], None)
+        elif row["place_id"] in meta_pending:
+            meta = meta_pending.pop(row["place_id"])
+
+        download_target = ""
+        download_state = ""
+        download_total = 0
+        is_download = meta is not None or visit_type_code == 7
+        if meta:
+            download_target, download_state, download_total, title = _firefox_download_fields(meta, title)
+            extra.update(meta)
+
+        records.append(
+            HistoryRecord(
+                username=artifact.username,
+                browser=artifact.browser,
+                url=row["url"] or "",
+                title=title,
+                visit_count=int(row["visit_count"] or 0),
+                last_visit=firefox_to_datetime(row["visit_date"]),
+                source_file=str(artifact.path),
+                profile=artifact.profile,
+                visit_type="DOWNLOAD" if is_download else vt_label,
+                typed_count=int(row["typed"] or 0),
+                event_type=EVENT_DOWNLOAD if is_download else EVENT_HISTORY,
+                download_target=download_target,
+                download_total_bytes=download_total,
+                download_state=download_state,
+                extra=extra,
+            )
+        )
+    return records
+
+
+def _parse_firefox_places_fallback(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+    download_meta: dict,
+) -> List[HistoryRecord]:
+    cur = conn.execute(
+        """
+        SELECT p.id           AS place_id,
+               p.url          AS url,
+               p.title        AS title,
+               p.visit_count  AS visit_count,
+               p.last_visit_date AS last_visit_date,
+               p.typed        AS typed
+        FROM moz_places p
+        WHERE p.url IS NOT NULL
+        ORDER BY p.last_visit_date DESC
+        """
+    )
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        meta = download_meta.get(row["place_id"])
+        is_download = meta is not None
+        title = (row["title"] or "").strip()
+
+        download_target = ""
+        download_state = ""
+        download_total = 0
+        if meta:
+            download_target, download_state, download_total, title = _firefox_download_fields(meta, title)
+
+        records.append(
+            HistoryRecord(
+                username=artifact.username,
+                browser=artifact.browser,
+                url=row["url"] or "",
+                title=title,
+                visit_count=int(row["visit_count"] or 0),
+                last_visit=firefox_to_datetime(row["last_visit_date"]),
+                source_file=str(artifact.path),
+                profile=artifact.profile,
+                visit_type="DOWNLOAD" if is_download else "",
+                typed_count=int(row["typed"] or 0),
+                event_type=EVENT_DOWNLOAD if is_download else EVENT_HISTORY,
+                download_target=download_target,
+                download_total_bytes=download_total,
+                download_state=download_state,
+                extra=dict(meta or {}),
+            )
+        )
+    return records
 
 
 def _collect_firefox_download_metadata(conn: sqlite3.Connection) -> dict:
@@ -619,11 +820,16 @@ def _collect_firefox_download_metadata(conn: sqlite3.Connection) -> dict:
 # ---------------------------------------------------------------------------
 
 def parse_safari(artifact: HistoryArtifact) -> ParseResult:
-    """Parse a Safari ``History.db`` database."""
+    """Parse a Safari ``History.db`` database.
+
+    Emits one record per row of ``history_visits`` (with per-visit titles,
+    redirect sources, and the iCloud-sync ``origin`` flag when present),
+    falling back to per-item summary rows on very old schemas.
+    """
     result = ParseResult(artifact=artifact)
     with _copy_to_temp(artifact.path) as tmp_db:
         try:
-            conn = _open_readonly(tmp_db)
+            conn = _open_recovered(tmp_db)
         except sqlite3.Error as exc:
             result.error = f"SQLite open failed: {exc}"
             return result
@@ -634,40 +840,29 @@ def parse_safari(artifact: HistoryArtifact) -> ParseResult:
                 return result
 
             try:
-                cur = conn.execute(
-                    """
-                    SELECT hi.id            AS id,
-                           hi.url           AS url,
-                           hi.visit_count   AS visit_count,
-                           (
-                               SELECT title FROM history_visits
-                               WHERE history_item = hi.id AND title IS NOT NULL
-                               ORDER BY visit_time DESC LIMIT 1
-                           ) AS title,
-                           (
-                               SELECT MAX(visit_time) FROM history_visits
-                               WHERE history_item = hi.id
-                           ) AS last_visit
-                    FROM history_items hi
-                    ORDER BY last_visit DESC
-                    """
-                )
+                if _table_exists(conn, "history_visits"):
+                    result.records.extend(_parse_safari_visits(conn, artifact))
+                else:
+                    cur = conn.execute(
+                        "SELECT url, visit_count FROM history_items ORDER BY visit_count DESC"
+                    )
+                    for row in cur.fetchall():
+                        result.records.append(
+                            HistoryRecord(
+                                username=artifact.username,
+                                browser=artifact.browser,
+                                url=row["url"] or "",
+                                title="",
+                                visit_count=int(row["visit_count"] or 0),
+                                last_visit=None,
+                                source_file=str(artifact.path),
+                                profile=artifact.profile,
+                            )
+                        )
+                    result.note = "No 'history_visits' table - timestamps unavailable."
             except sqlite3.Error as exc:
                 result.error = f"Query failed: {exc}"
                 return result
-
-            for row in cur.fetchall():
-                record = HistoryRecord(
-                    username=artifact.username,
-                    browser=artifact.browser,
-                    url=row["url"] or "",
-                    title=(row["title"] or "").strip() or "",
-                    visit_count=int(row["visit_count"] or 0),
-                    last_visit=safari_to_datetime(row["last_visit"]),
-                    source_file=str(artifact.path),
-                    profile=artifact.profile,
-                )
-                result.records.append(record)
         except sqlite3.DatabaseError as exc:
             result.error = f"Database error: {exc}"
         finally:
@@ -677,6 +872,55 @@ def parse_safari(artifact: HistoryArtifact) -> ParseResult:
                 pass
 
     return result
+
+
+def _parse_safari_visits(
+    conn: sqlite3.Connection,
+    artifact: HistoryArtifact,
+) -> List[HistoryRecord]:
+    visit_cols = _column_set(conn, "history_visits")
+    select = [
+        "hv.visit_time AS visit_time",
+        "hv.title AS title",
+        "hi.url AS url",
+        "hi.visit_count AS visit_count",
+    ]
+    if "redirect_source" in visit_cols:
+        select.append("hv.redirect_source AS redirect_source")
+    if "origin" in visit_cols:
+        select.append("hv.origin AS origin")
+
+    cur = conn.execute(
+        f"SELECT {', '.join(select)} FROM history_visits hv "
+        "JOIN history_items hi ON hi.id = hv.history_item "
+        "ORDER BY hv.visit_time DESC"
+    )
+
+    records: List[HistoryRecord] = []
+    for row in cur.fetchall():
+        keys = row.keys()
+        extra: dict = {}
+        if "redirect_source" in keys and row["redirect_source"]:
+            extra["redirect_source"] = row["redirect_source"]
+        # origin != 0 marks visits synced from another device via iCloud -
+        # attribution matters, so surface it.
+        if "origin" in keys and row["origin"]:
+            extra["origin"] = "icloud_synced"
+
+        records.append(
+            HistoryRecord(
+                username=artifact.username,
+                browser=artifact.browser,
+                url=row["url"] or "",
+                title=(row["title"] or "").strip(),
+                visit_count=int(row["visit_count"] or 0),
+                last_visit=safari_to_datetime(row["visit_time"]),
+                source_file=str(artifact.path),
+                profile=artifact.profile,
+                extra=extra,
+            )
+        )
+    return records
 
 
 # ---------------------------------------------------------------------------
@@ -699,11 +943,13 @@ def parse_folder_artifact(artifact: HistoryArtifact) -> ParseResult:
         for child in sorted(base.rglob("*")):
             if not child.is_file():
                 continue
+            stat = None
+            mtime = None
             try:
                 stat = child.stat()
                 mtime = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
             except OSError:
-                mtime = None
+                pass
 
             rel = child.relative_to(base)
             record = HistoryRecord(
@@ -717,7 +963,7 @@ def parse_folder_artifact(artifact: HistoryArtifact) -> ParseResult:
                 profile=artifact.profile,
                 visit_type="FILE_ARTIFACT",
                 event_type=EVENT_FILE,
-                extra={"size": stat.st_size if mtime else 0},
+                extra={"size": stat.st_size if stat else 0},
             )
             result.records.append(record)
     except OSError as exc:

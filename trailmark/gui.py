@@ -15,14 +15,18 @@ Long-running work runs in :class:`ScanWorker` and :class:`ParseWorker`
 
 from __future__ import annotations
 
+import html as _html
+import json
 import re
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional, Sequence
+from urllib.parse import parse_qsl, urlsplit
 
 from PyQt6.QtCore import (
     QAbstractTableModel,
+    QDateTime,
     QModelIndex,
     QObject,
     QRegularExpression,
@@ -31,6 +35,7 @@ from PyQt6.QtCore import (
     QSortFilterProxyModel,
     Qt,
     QThread,
+    QTimer,
     QUrl,
     pyqtSignal,
     pyqtSlot,
@@ -50,6 +55,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDateTimeEdit,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -69,6 +75,7 @@ from PyQt6.QtWidgets import (
     QStatusBar,
     QStyle,
     QTableView,
+    QTextBrowser,
     QToolBar,
     QVBoxLayout,
     QWidget,
@@ -86,6 +93,8 @@ from .parser import (
     cleanup_orphaned_temp_dirs,
 )
 from .scanner import HistoryArtifact, compute_sha256, inspect_file, scan_directory
+from .theme import PALETTE, build_stylesheet
+from .util import defang_url, format_bytes as _format_bytes, truncate as _truncate
 
 _log = get_logger(__name__)
 
@@ -205,27 +214,16 @@ class HashWorker(QThread):
         self.completed.emit(self.artifact, digest)
 
 
+def _section_label(text: str) -> QLabel:
+    """Small uppercase panel heading, styled centrally via the theme QSS."""
+    label = QLabel(text.upper())
+    label.setObjectName("sectionLabel")
+    return label
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
-
-def _format_bytes(value: int) -> str:
-    """Return a short human-friendly byte count (e.g. ``12.4 MB``)."""
-    try:
-        n = float(value)
-    except (TypeError, ValueError):
-        return ""
-    if n <= 0:
-        return ""
-    units = ["B", "KB", "MB", "GB", "TB"]
-    idx = 0
-    while n >= 1024 and idx < len(units) - 1:
-        n /= 1024
-        idx += 1
-    if idx == 0:
-        return f"{int(n)} {units[idx]}"
-    return f"{n:.2f} {units[idx]}"
-
 
 class HistoryTableModel(QAbstractTableModel):
     """High-performance model backed by an in-memory list of records."""
@@ -263,6 +261,10 @@ class HistoryTableModel(QAbstractTableModel):
         self._records: List[HistoryRecord] = []
         self._suspicious_re: Optional[re.Pattern] = None
         self._highlight_enabled = True
+        # Records are immutable once parsed, so the (regex-driven) suspicious
+        # flag is cached per record. Without this every repaint / stats update
+        # re-ran the keyword regex over the entire dataset.
+        self._susp_cache: dict = {}
 
     # -- Public API ---------------------------------------------------------
 
@@ -273,6 +275,7 @@ class HistoryTableModel(QAbstractTableModel):
     def set_records(self, records: Sequence[HistoryRecord]) -> None:
         self.beginResetModel()
         self._records = list(records)
+        self._susp_cache.clear()
         self.endResetModel()
 
     def append_records(self, records: Sequence[HistoryRecord]) -> None:
@@ -288,9 +291,11 @@ class HistoryTableModel(QAbstractTableModel):
             return
         self.beginResetModel()
         self._records = []
+        self._susp_cache.clear()
         self.endResetModel()
 
     def set_suspicious_keywords(self, keywords: Sequence[str]) -> None:
+        self._susp_cache.clear()
         cleaned = [k for k in keywords if k.strip()]
         if not cleaned:
             self._suspicious_re = None
@@ -318,8 +323,13 @@ class HistoryTableModel(QAbstractTableModel):
     def is_suspicious(self, record: HistoryRecord) -> bool:
         if not self._suspicious_re:
             return False
-        haystack = f"{record.url}\n{record.title}\n{record.download_target}"
-        return bool(self._suspicious_re.search(haystack))
+        key = id(record)
+        cached = self._susp_cache.get(key)
+        if cached is None:
+            haystack = f"{record.url}\n{record.title}\n{record.download_target}"
+            cached = bool(self._suspicious_re.search(haystack))
+            self._susp_cache[key] = cached
+        return cached
 
     def record_at(self, row: int) -> Optional[HistoryRecord]:
         if 0 <= row < len(self._records):
@@ -358,10 +368,10 @@ class HistoryTableModel(QAbstractTableModel):
             return self._sort_value(record, col)
 
         if role == Qt.ItemDataRole.BackgroundRole and self._highlight_enabled and self.is_suspicious(record):
-            return QBrush(QColor(95, 30, 30))
+            return QBrush(QColor(PALETTE["danger_bg"]))
 
         if role == Qt.ItemDataRole.ForegroundRole and self._highlight_enabled and self.is_suspicious(record):
-            return QBrush(QColor(255, 200, 200))
+            return QBrush(QColor(PALETTE["danger_text"]))
 
         if role == Qt.ItemDataRole.FontRole and col in (self.COL_URL, self.COL_DOWNLOAD_TARGET):
             font = QFont()
@@ -448,11 +458,20 @@ class RecordFilterProxy(QSortFilterProxyModel):
         self._user_filter = ""
         self._event_filter = ""  # "" / "history" / "download" / "file"
         self._only_suspicious = False
+        self._time_after: Optional[datetime] = None
+        self._time_before: Optional[datetime] = None
         # Per-column include / exclude value sets keyed by source-model column.
         self._col_include: dict = {}
         self._col_exclude: dict = {}
+        # (haystack, haystack_lower) per record - building these strings for
+        # every row on every keystroke dominated filter latency.
+        self._haystack_cache: dict = {}
         self.setSortRole(Qt.ItemDataRole.UserRole)
         self.setDynamicSortFilter(True)
+
+    def setSourceModel(self, model) -> None:  # noqa: D401 - Qt API
+        super().setSourceModel(model)
+        model.modelReset.connect(self._haystack_cache.clear)
 
     def set_search(self, text: str, *, use_regex: bool, case_sensitive: bool) -> None:
         self._needle = text or ""
@@ -481,6 +500,12 @@ class RecordFilterProxy(QSortFilterProxyModel):
 
     def set_only_suspicious(self, enabled: bool) -> None:
         self._only_suspicious = bool(enabled)
+        self.invalidateFilter()
+
+    def set_time_range(self, after: Optional[datetime], before: Optional[datetime]) -> None:
+        """Restrict rows to ``after <= last_visit <= before`` (UTC, either side optional)."""
+        self._time_after = after
+        self._time_before = before
         self.invalidateFilter()
 
     # -- Per-column include / exclude --------------------------------------
@@ -557,6 +582,17 @@ class RecordFilterProxy(QSortFilterProxyModel):
         if self._only_suspicious and not model.is_suspicious(record):
             return False
 
+        if self._time_after or self._time_before:
+            lv = record.last_visit
+            if lv is None:
+                return False
+            if lv.tzinfo is None:
+                lv = lv.replace(tzinfo=timezone.utc)
+            if self._time_after and lv < self._time_after:
+                return False
+            if self._time_before and lv > self._time_before:
+                return False
+
         for col, include_set in self._col_include.items():
             if not include_set:
                 continue
@@ -573,17 +609,23 @@ class RecordFilterProxy(QSortFilterProxyModel):
         if not self._needle:
             return True
 
-        haystack = " | ".join([
-            record.username,
-            record.browser,
-            record.url,
-            record.title,
-            record.download_target,
-            record.visit_type,
-            str(record.visit_count),
-            record.last_visit.isoformat() if record.last_visit else "",
-            record.source_file,
-        ])
+        key = id(record)
+        cached = self._haystack_cache.get(key)
+        if cached is None:
+            haystack = " | ".join([
+                record.username,
+                record.browser,
+                record.url,
+                record.title,
+                record.download_target,
+                record.visit_type,
+                str(record.visit_count),
+                record.last_visit.isoformat() if record.last_visit else "",
+                record.source_file,
+            ])
+            cached = (haystack, haystack.lower())
+            self._haystack_cache[key] = cached
+        haystack, haystack_lower = cached
 
         if self._use_regex and self._regex is not None:
             if not self._regex.isValid():
@@ -592,7 +634,7 @@ class RecordFilterProxy(QSortFilterProxyModel):
 
         if self._case_sensitive:
             return self._needle in haystack
-        return self._needle.lower() in haystack.lower()
+        return self._needle.lower() in haystack_lower
 
 
 class ArtifactTableModel(QAbstractTableModel):
@@ -709,7 +751,7 @@ class ArtifactTableModel(QAbstractTableModel):
             return str(getattr(artifact, attr, ""))
 
         if role == Qt.ItemDataRole.ForegroundRole and key in self._errors:
-            return QBrush(QColor(255, 120, 120))
+            return QBrush(QColor(PALETTE["danger"]))
         if role == Qt.ItemDataRole.UserRole:
             return artifact
         return None
@@ -804,68 +846,7 @@ class MainWindow(QMainWindow):
     # -- UI construction ----------------------------------------------------
 
     def _apply_dark_palette(self) -> None:
-        self.setStyleSheet(
-            """
-            QMainWindow, QWidget {
-                background-color: #14171d;
-                color: #d8dee9;
-                font-family: 'Segoe UI', sans-serif;
-                font-size: 12px;
-            }
-            QStatusBar { background-color: #1c2129; color: #9aa4b6; }
-            QToolBar { background-color: #1c2129; border: none; padding: 4px; spacing: 6px; }
-            QMenuBar { background-color: #1c2129; color: #d8dee9; }
-            QMenuBar::item:selected { background-color: #2a3140; }
-            QMenu { background-color: #1c2129; color: #d8dee9; border: 1px solid #303846; }
-            QMenu::item:selected { background-color: #2a3140; }
-            QLineEdit, QComboBox, QPlainTextEdit {
-                background-color: #1c2129;
-                color: #d8dee9;
-                border: 1px solid #303846;
-                border-radius: 4px;
-                padding: 4px 8px;
-                selection-background-color: #5294e2;
-                selection-color: #ffffff;
-            }
-            QLineEdit:focus, QComboBox:focus { border-color: #5294e2; }
-            QPushButton {
-                background-color: #2a3140;
-                color: #d8dee9;
-                border: 1px solid #303846;
-                border-radius: 4px;
-                padding: 5px 12px;
-            }
-            QPushButton:hover { background-color: #303846; }
-            QPushButton:pressed { background-color: #5294e2; color: #fff; }
-            QHeaderView::section {
-                background-color: #1c2129;
-                color: #d8dee9;
-                padding: 6px;
-                border: none;
-                border-right: 1px solid #303846;
-                border-bottom: 1px solid #303846;
-            }
-            QTableView, QListWidget, QPlainTextEdit, QTreeView {
-                background-color: #181c23;
-                gridline-color: #232a35;
-                alternate-background-color: #1c2129;
-                selection-background-color: #2c5391;
-                selection-color: #ffffff;
-                border: 1px solid #303846;
-            }
-            QSplitter::handle { background-color: #232a35; }
-            QSplitter::handle:hover { background-color: #5294e2; }
-            QCheckBox { spacing: 6px; }
-            QProgressBar {
-                background-color: #181c23;
-                border: 1px solid #303846;
-                border-radius: 4px;
-                text-align: center;
-                color: #d8dee9;
-            }
-            QProgressBar::chunk { background-color: #5294e2; border-radius: 3px; }
-            """
-        )
+        self.setStyleSheet(build_stylesheet())
 
     def _icon(self, std: QStyle.StandardPixmap) -> QIcon:
         return self.style().standardIcon(std)
@@ -935,8 +916,16 @@ class MainWindow(QMainWindow):
         self._act_highlight = act_highlight
 
         act_only_susp = QAction("Show Only &Suspicious", self, checkable=True)
-        act_only_susp.toggled.connect(self._proxy.set_only_suspicious)
+        act_only_susp.toggled.connect(self._on_only_suspicious_toggled)
         view_menu.addAction(act_only_susp)
+        self._act_only_susp = act_only_susp
+
+        act_inspector = QAction("Record &Inspector", self, checkable=True)
+        act_inspector.setChecked(True)
+        act_inspector.setShortcut(QKeySequence("Ctrl+I"))
+        act_inspector.toggled.connect(self._on_inspector_toggled)
+        view_menu.addAction(act_inspector)
+        self._act_inspector = act_inspector
 
         view_menu.addSeparator()
         act_keywords = QAction("Edit Suspicious &Keywords...", self)
@@ -1012,7 +1001,14 @@ class MainWindow(QMainWindow):
         self._search_input = QLineEdit()
         self._search_input.setMinimumWidth(280)
         self._search_input.setPlaceholderText("Filter URL / title / username... (Ctrl+F)")
-        self._search_input.textChanged.connect(self._on_search_changed)
+        self._search_input.setClearButtonEnabled(True)
+        # Debounce keystrokes: re-filtering hundreds of thousands of rows on
+        # every character makes typing feel laggy on big cases.
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._on_search_changed)
+        self._search_input.textChanged.connect(lambda _t: self._search_timer.start())
         toolbar.addWidget(self._search_input)
 
         self._regex_check = QCheckBox("Regex")
@@ -1031,6 +1027,45 @@ class MainWindow(QMainWindow):
         focus_search.triggered.connect(lambda: self._search_input.setFocus())
         self.addAction(focus_search)
 
+        # ---- Second row: time range filter --------------------------------
+        self.addToolBarBreak()
+        time_bar = QToolBar("Time Filter")
+        time_bar.setMovable(False)
+        self.addToolBar(time_bar)
+
+        self._time_from_check = QCheckBox("From (UTC)")
+        time_bar.addWidget(self._time_from_check)
+        self._time_from_edit = QDateTimeEdit()
+        self._time_from_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self._time_from_edit.setCalendarPopup(True)
+        self._time_from_edit.setDateTime(QDateTime.currentDateTimeUtc().addDays(-7))
+        self._time_from_edit.setEnabled(False)
+        time_bar.addWidget(self._time_from_edit)
+
+        time_bar.addWidget(QLabel("  "))
+        self._time_to_check = QCheckBox("To (UTC)")
+        time_bar.addWidget(self._time_to_check)
+        self._time_to_edit = QDateTimeEdit()
+        self._time_to_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
+        self._time_to_edit.setCalendarPopup(True)
+        self._time_to_edit.setDateTime(QDateTime.currentDateTimeUtc())
+        self._time_to_edit.setEnabled(False)
+        time_bar.addWidget(self._time_to_edit)
+
+        time_bar.addSeparator()
+        for label, hours in (("Last 24h", 24), ("Last 7d", 24 * 7), ("Last 30d", 24 * 30)):
+            act = QAction(label, self)
+            act.triggered.connect(lambda _checked=False, h=hours: self._apply_time_preset(h))
+            time_bar.addAction(act)
+        clear_act = QAction("Clear Time Filter", self)
+        clear_act.triggered.connect(self._clear_time_filter)
+        time_bar.addAction(clear_act)
+
+        for widget in (self._time_from_check, self._time_to_check):
+            widget.toggled.connect(self._on_time_filter_changed)
+        for widget in (self._time_from_edit, self._time_to_edit):
+            widget.dateTimeChanged.connect(self._on_time_filter_changed)
+
     def _build_layout(self) -> None:
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -1045,15 +1080,15 @@ class MainWindow(QMainWindow):
         artifacts_panel = QWidget()
         ap_layout = QVBoxLayout(artifacts_panel)
         ap_layout.setContentsMargins(0, 0, 0, 0)
-        ap_label = QLabel("Discovered Artifacts")
-        ap_label.setStyleSheet("font-weight: 600; color: #fff; padding: 4px 2px;")
-        ap_layout.addWidget(ap_label)
+        ap_layout.addWidget(_section_label("Discovered Artifacts"))
 
         self._artifact_table = QTableView()
         self._artifact_table.setModel(self._artifact_model)
         self._artifact_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._artifact_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._artifact_table.setAlternatingRowColors(True)
+        self._artifact_table.setShowGrid(False)
+        self._artifact_table.verticalHeader().setDefaultSectionSize(26)
         self._artifact_table.verticalHeader().setVisible(False)
         self._artifact_table.setSortingEnabled(True)
         hh = self._artifact_table.horizontalHeader()
@@ -1067,9 +1102,7 @@ class MainWindow(QMainWindow):
         metadata_panel = QWidget()
         mp_layout = QVBoxLayout(metadata_panel)
         mp_layout.setContentsMargins(0, 0, 0, 0)
-        mp_label = QLabel("Artifact Metadata")
-        mp_label.setStyleSheet("font-weight: 600; color: #fff; padding: 4px 2px;")
-        mp_layout.addWidget(mp_label)
+        mp_layout.addWidget(_section_label("Artifact Metadata"))
 
         self._metadata_view = QPlainTextEdit()
         self._metadata_view.setReadOnly(True)
@@ -1091,9 +1124,7 @@ class MainWindow(QMainWindow):
         rp_layout = QVBoxLayout(records_panel)
         rp_layout.setContentsMargins(0, 0, 0, 0)
         rp_layout.setSpacing(4)
-        rp_label = QLabel("Records")
-        rp_label.setStyleSheet("font-weight: 600; color: #fff; padding: 4px 2px;")
-        rp_layout.addWidget(rp_label)
+        rp_layout.addWidget(_section_label("Records"))
 
         self._filter_strip = QWidget()
         self._filter_strip_layout = QHBoxLayout(self._filter_strip)
@@ -1108,7 +1139,8 @@ class MainWindow(QMainWindow):
         self._record_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._record_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._record_table.setAlternatingRowColors(True)
-        self._record_table.verticalHeader().setDefaultSectionSize(22)
+        self._record_table.setShowGrid(False)
+        self._record_table.verticalHeader().setDefaultSectionSize(24)
         self._record_table.verticalHeader().setVisible(False)
         rh = self._record_table.horizontalHeader()
         rh.setStretchLastSection(True)
@@ -1123,25 +1155,64 @@ class MainWindow(QMainWindow):
         rp_layout.addWidget(self._record_table)
 
         self._configure_record_columns()
+        self._record_table.selectionModel().currentRowChanged.connect(
+            self._on_record_selection_changed
+        )
 
-        # Quick stats row underneath records
+        # Quick stats row underneath records: counts plus clickable filter
+        # chips so the most important numbers are also one-click pivots.
+        stats_row = QHBoxLayout()
+        stats_row.setContentsMargins(2, 0, 2, 0)
+        stats_row.setSpacing(10)
         self._stats_label = QLabel("")
-        self._stats_label.setStyleSheet("color: #8a93a4; padding: 2px;")
-        rp_layout.addWidget(self._stats_label)
+        self._stats_label.setObjectName("statsLabel")
+        stats_row.addWidget(self._stats_label)
 
-        errors_panel = QWidget()
-        ep_layout = QVBoxLayout(errors_panel)
+        self._chip_downloads = QPushButton("Downloads: 0")
+        self._chip_downloads.setObjectName("chipAccent")
+        self._chip_downloads.setCheckable(True)
+        self._chip_downloads.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chip_downloads.setToolTip("Toggle: show download events only")
+        self._chip_downloads.toggled.connect(self._on_downloads_chip_toggled)
+        stats_row.addWidget(self._chip_downloads)
+
+        self._chip_suspicious = QPushButton("Suspicious: 0")
+        self._chip_suspicious.setObjectName("chipDanger")
+        self._chip_suspicious.setCheckable(True)
+        self._chip_suspicious.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._chip_suspicious.setToolTip("Toggle: show suspicious records only")
+        self._chip_suspicious.toggled.connect(self._on_suspicious_chip_toggled)
+        stats_row.addWidget(self._chip_suspicious)
+
+        stats_row.addStretch(1)
+        rp_layout.addLayout(stats_row)
+
+        # ---- Record inspector -------------------------------------------
+        self._inspector_panel = QWidget()
+        ip_layout = QVBoxLayout(self._inspector_panel)
+        ip_layout.setContentsMargins(0, 0, 0, 0)
+        ip_layout.addWidget(_section_label("Record Inspector"))
+        self._inspector = QTextBrowser()
+        self._inspector.setOpenLinks(False)
+        self._inspector.setOpenExternalLinks(False)
+        self._inspector.setPlaceholderText("Select a record to inspect it (Ctrl+I toggles this panel)...")
+        ip_layout.addWidget(self._inspector)
+
+        # ---- Errors panel (hidden until something goes wrong) ------------
+        self._errors_panel = QWidget()
+        ep_layout = QVBoxLayout(self._errors_panel)
         ep_layout.setContentsMargins(0, 0, 0, 0)
-        ep_label = QLabel("Parse Errors / Notes")
-        ep_label.setStyleSheet("font-weight: 600; color: #fff; padding: 4px 2px;")
-        ep_layout.addWidget(ep_label)
+        ep_layout.addWidget(_section_label("Parse Errors / Notes"))
         self._errors_list = QListWidget()
         ep_layout.addWidget(self._errors_list)
+        self._errors_panel.setVisible(False)
 
         right.addWidget(records_panel)
-        right.addWidget(errors_panel)
-        right.setStretchFactor(0, 5)
-        right.setStretchFactor(1, 1)
+        right.addWidget(self._inspector_panel)
+        right.addWidget(self._errors_panel)
+        right.setStretchFactor(0, 6)
+        right.setStretchFactor(1, 2)
+        right.setStretchFactor(2, 1)
 
         horizontal.addWidget(left)
         horizontal.addWidget(right)
@@ -1163,6 +1234,7 @@ class MainWindow(QMainWindow):
         self._progress.setMaximumWidth(260)
         self._progress.setRange(0, 100)
         self._progress.setValue(0)
+        self._progress.setTextVisible(False)  # slim modern bar; counts live in the status text
         self._progress.setVisible(False)
         bar.addPermanentWidget(self._progress)
 
@@ -1250,6 +1322,7 @@ class MainWindow(QMainWindow):
         self._record_model.clear()
         self._parse_results = []
         self._errors_list.clear()
+        self._errors_panel.setVisible(False)
 
         self._parse_worker = ParseWorker(artifacts, self)
         self._parse_worker.progress.connect(self._on_parse_progress)
@@ -1276,7 +1349,9 @@ class MainWindow(QMainWindow):
         self._record_model.clear()
         self._parse_results = []
         self._errors_list.clear()
+        self._errors_panel.setVisible(False)
         self._metadata_view.clear()
+        self._inspector.clear()
         self._refresh_filters()
         self._update_status("Cleared all results")
 
@@ -1346,7 +1421,10 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, "Directory artifacts have no single file hash.")
             return
         if self._hash_worker and self._hash_worker.isRunning():
-            self._hash_worker.wait(100)
+            # Never replace a running QThread: dropping the last reference to
+            # a live thread crashes with "QThread destroyed while running".
+            self._update_status("A hash is already being computed - please wait...")
+            return
         self._hash_worker = HashWorker(artifact, self)
         self._hash_worker.completed.connect(self._on_hash_complete)
         self._update_status(f"Hashing {artifact.path.name}...")
@@ -1368,10 +1446,15 @@ class MainWindow(QMainWindow):
                 f"<h3>{APP_NAME}</h3>"
                 f"<p>Version {__version__}</p>"
                 "<p>Forensic browser-history viewer for MDR analysts. Parses "
-                "Chromium, Firefox and Safari SQLite databases plus IE/Windows "
-                "history and RDP cache folder artifacts.</p>"
-                "<p>Source databases are copied to a temporary location and "
-                "opened read-only so evidence is never modified.</p>"
+                "Chromium, Firefox and Safari SQLite databases (one record "
+                "per visit, plus downloads and search terms) as well as "
+                "IE/Windows history and RDP cache folder artifacts.</p>"
+                "<p>Source databases are never opened in place: each is "
+                "copied to a temporary location, any write-ahead log is "
+                "recovered into the copy, and the copy is then read in "
+                "query-only mode. Evidence files are never modified.</p>"
+                "<p>URLs are displayed and exported defanged; opening one in "
+                "a browser always requires explicit confirmation.</p>"
             ),
         )
 
@@ -1384,6 +1467,8 @@ class MainWindow(QMainWindow):
         self._record_model.clear()
         self._parse_results = []
         self._errors_list.clear()
+        self._errors_panel.setVisible(False)
+        self._inspector.clear()
 
         self._scan_worker = ScanWorker(root, self)
         self._scan_worker.artifact_found.connect(self._on_artifact_found)
@@ -1433,12 +1518,14 @@ class MainWindow(QMainWindow):
         self._artifact_model.update_parse_result(result)
         if result.error:
             item = QListWidgetItem(f"[error] {result.artifact.browser} | {result.artifact.path}\n        {result.error}")
-            item.setForeground(QBrush(QColor(255, 110, 110)))
+            item.setForeground(QBrush(QColor(PALETTE["danger"])))
             self._errors_list.addItem(item)
+            self._errors_panel.setVisible(True)
         elif result.note:
             item = QListWidgetItem(f"[note]  {result.artifact.browser} | {result.artifact.path}\n        {result.note}")
-            item.setForeground(QBrush(QColor(240, 198, 116)))
+            item.setForeground(QBrush(QColor(PALETTE["warn"])))
             self._errors_list.addItem(item)
+            self._errors_panel.setVisible(True)
 
     @pyqtSlot(int, int)
     def _on_parse_finished(self, records: int, errors: int) -> None:
@@ -1486,6 +1573,90 @@ class MainWindow(QMainWindow):
             for note in artifact.notes:
                 lines.append(f"  - {note}")
         self._metadata_view.setPlainText("\n".join(lines))
+
+    def _on_record_selection_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if not current.isValid():
+            self._inspector.clear()
+            return
+        source_idx = self._proxy.mapToSource(current)
+        record = self._record_model.record_at(source_idx.row())
+        self._update_inspector(record)
+
+    def _update_inspector(self, record: Optional[HistoryRecord]) -> None:
+        """Render the full, untruncated record in the inspector panel.
+
+        URLs are shown defanged; the raw value is available via the context
+        menu's copy actions, never as a clickable link.
+        """
+        if record is None:
+            self._inspector.clear()
+            return
+
+        def esc(value) -> str:
+            return _html.escape(str(value)) if value not in (None, "") else "<i>-</i>"
+
+        ts = ""
+        if record.last_visit:
+            dt = record.last_visit
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+        rows = [
+            ("Browser", esc(record.browser)),
+            ("User", esc(record.username)),
+            ("Profile", esc(record.profile)),
+            ("Event", esc((record.event_type or "").upper())),
+            ("Visit type", esc(record.visit_type)),
+            ("Time", esc(ts)),
+            ("Visit count", esc(record.visit_count)),
+            ("Typed count", esc(record.typed_count)),
+            ("URL (defanged)", f"<code>{esc(defang_url(record.url))}</code>"),
+            ("Title", esc(record.title)),
+        ]
+
+        try:
+            split = urlsplit(record.url)
+            if split.hostname:
+                rows.append(("Host", esc(split.hostname)))
+            params = parse_qsl(split.query, keep_blank_values=True)
+            if params:
+                param_html = "<br>".join(
+                    f"<code>{_html.escape(k)}</code> = {_html.escape(v)}" for k, v in params[:25]
+                )
+                if len(params) > 25:
+                    param_html += f"<br><i>... {len(params) - 25} more</i>"
+                rows.append(("Query params", param_html))
+        except ValueError:
+            pass
+
+        if record.is_download:
+            rows.extend([
+                ("Download target", f"<code>{esc(record.download_target)}</code>"),
+                ("MIME type", esc(record.download_mime_type)),
+                ("Size", esc(_format_bytes(record.download_total_bytes))),
+                ("Received", esc(_format_bytes(record.download_received_bytes))),
+                ("State", esc(record.download_state)),
+                ("Referrer (defanged)", f"<code>{esc(defang_url(record.download_referrer))}</code>"),
+            ])
+
+        rows.append(("Source file", f"<code>{esc(record.source_file)}</code>"))
+
+        if record.extra:
+            extra_json = _html.escape(json.dumps(record.extra, indent=2, default=str))
+            rows.append(("Extra", f"<pre style='margin:0'>{extra_json}</pre>"))
+
+        muted = PALETTE["muted"]
+        body = "".join(
+            "<tr>"
+            f"<td style='color:{muted}; padding:2px 12px 2px 2px; vertical-align:top; white-space:nowrap'>{label}</td>"
+            f"<td style='padding:2px; word-break:break-all'>{value}</td>"
+            "</tr>"
+            for label, value in rows
+        )
+        self._inspector.setHtml(
+            f"<table style='font-size:12px; font-family:Consolas, \"Cascadia Mono\", monospace'>{body}</table>"
+        )
 
     @pyqtSlot(object, str)
     def _on_hash_complete(self, artifact: HistoryArtifact, digest: str) -> None:
@@ -1550,13 +1721,19 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         menu.addAction("Copy Cell", lambda: QGuiApplication.clipboard().setText(cell_value))
         menu.addAction("Copy URL", lambda: self._copy_field(records, "url"))
+        menu.addAction(
+            "Copy URL (defanged)",
+            lambda: QGuiApplication.clipboard().setText(
+                "\n".join(defang_url(r.url) for r in records if r.url)
+            ),
+        )
         menu.addAction("Copy Title", lambda: self._copy_field(records, "title"))
         if any(r.is_download for r in records):
             menu.addAction("Copy Download Target", lambda: self._copy_field(records, "download_target"))
         menu.addAction("Copy Row", lambda: self._copy_rows(records))
         menu.addAction("Copy Row as JSON", lambda: self._copy_rows_json(records))
         menu.addSeparator()
-        menu.addAction("Open URL in Browser", lambda: self._open_urls(records))
+        menu.addAction("Open URL in Browser (confirm)...", lambda: self._open_urls(records))
         menu.addAction("Open Source File Location", lambda: self._open_in_explorer(Path(records[0].source_file)))
         if any(r.is_download and r.download_target for r in records):
             menu.addAction(
@@ -1594,9 +1771,15 @@ class MainWindow(QMainWindow):
         menu.exec(header.mapToGlobal(pos))
 
     def _on_record_double_clicked(self, idx) -> None:
+        # Deliberately does NOT open the URL: double-clicking evidence used to
+        # launch it in the analyst's own browser - one slip detonates a C2 /
+        # phishing link on the analyst workstation. Double-click now focuses
+        # the inspector; opening a URL is an explicit, confirmed menu action.
+        if not self._act_inspector.isChecked():
+            self._act_inspector.setChecked(True)
         records = self._selected_records()
         if records:
-            self._open_urls(records[:1])
+            self._update_inspector(records[0])
 
     # -- Helpers ------------------------------------------------------------
 
@@ -1645,13 +1828,42 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(_json.dumps(payload, indent=2, default=str))
 
     def _open_urls(self, records: Sequence[HistoryRecord]) -> None:
+        """Open evidence URLs in the default browser - after explicit confirmation.
+
+        Only http/https schemes are allowed, and the analyst is warned that
+        this contacts the remote server (touches attacker infrastructure,
+        may detonate a payload, and can tip off the adversary).
+        """
+        urls = []
         for record in records:
-            if not record.url:
-                continue
-            if not record.url.startswith(("http://", "https://", "ftp://", "file:")):
-                _log.debug("Skipping non-web URL: %s", record.url)
-                continue
-            webbrowser.open(record.url, new=2)
+            if record.url and record.url.lower().startswith(("http://", "https://")):
+                urls.append(record.url)
+            elif record.url:
+                _log.debug("Refusing to open non-http(s) URL: %s", record.url)
+        if not urls:
+            QMessageBox.information(self, APP_NAME, "No http/https URL selected to open.")
+            return
+
+        sample = "\n".join(_truncate(u, 100) for u in urls[:5])
+        if len(urls) > 5:
+            sample += f"\n... and {len(urls) - 5} more"
+        answer = QMessageBox.warning(
+            self,
+            APP_NAME,
+            (
+                f"Open {len(urls)} URL(s) from evidence in your default browser?\n\n"
+                f"{sample}\n\n"
+                "This contacts the remote server from THIS machine. It may "
+                "trigger malware, burn the investigation, or tip off an "
+                "attacker. Prefer 'Copy URL (defanged)' for reports."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for url in urls:
+            webbrowser.open(url, new=2)
 
     def _open_in_explorer(self, path: Path) -> None:
         try:
@@ -1734,7 +1946,7 @@ class MainWindow(QMainWindow):
             return
 
         prefix = QLabel("Active filters:")
-        prefix.setStyleSheet("color: #8a93a4; padding: 0 4px;")
+        prefix.setObjectName("statsLabel")
         layout.addWidget(prefix)
 
         for col, kind, value in filters:
@@ -1742,19 +1954,8 @@ class MainWindow(QMainWindow):
             preview = _truncate(value, 60) if value else "(empty)"
             op = "=" if kind == "include" else "\u2260"
             chip = QPushButton(f"{col_label} {op} \"{preview}\"  \u2715")
+            chip.setObjectName("chipInclude" if kind == "include" else "chipExclude")
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            color = "#5294e2" if kind == "include" else "#d97777"
-            chip.setStyleSheet(
-                "QPushButton {"
-                f" background-color: {'#1d3a66' if kind == 'include' else '#5a2a2a'};"
-                f" color: #ffffff;"
-                f" border: 1px solid {color};"
-                " border-radius: 10px;"
-                " padding: 2px 10px;"
-                " font-size: 11px;"
-                "}"
-                "QPushButton:hover { background-color: #303846; }"
-            )
             chip.setToolTip(f"{col_label} {op} {value!r}\nClick to remove this filter.")
             chip.clicked.connect(
                 lambda _checked=False, c=col, v=value, k=kind: self._proxy.remove_column_value(c, v, kind=k)
@@ -1762,15 +1963,8 @@ class MainWindow(QMainWindow):
             layout.addWidget(chip)
 
         clear_btn = QPushButton("Clear all")
+        clear_btn.setObjectName("chipNeutral")
         clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        clear_btn.setStyleSheet(
-            "QPushButton {"
-            " background-color: #2a3140; color: #d8dee9;"
-            " border: 1px solid #303846; border-radius: 10px;"
-            " padding: 2px 10px; font-size: 11px;"
-            "}"
-            "QPushButton:hover { background-color: #303846; }"
-        )
         clear_btn.clicked.connect(lambda: self._proxy.clear_column_filters(None))
         layout.addWidget(clear_btn)
 
@@ -1801,8 +1995,58 @@ class MainWindow(QMainWindow):
         self._update_stats_label()
 
     def _on_event_filter_changed(self) -> None:
-        self._proxy.set_event_filter(self._event_filter.currentData() or "")
+        event = self._event_filter.currentData() or ""
+        self._proxy.set_event_filter(event)
+        self._chip_downloads.blockSignals(True)
+        self._chip_downloads.setChecked(event == EVENT_DOWNLOAD)
+        self._chip_downloads.blockSignals(False)
         self._update_stats_label()
+
+    def _on_downloads_chip_toggled(self, checked: bool) -> None:
+        target = EVENT_DOWNLOAD if checked else ""
+        idx = self._event_filter.findData(target)
+        if idx >= 0:
+            self._event_filter.setCurrentIndex(idx)  # handler updates proxy + chip
+
+    def _on_only_suspicious_toggled(self, enabled: bool) -> None:
+        self._proxy.set_only_suspicious(enabled)
+        self._chip_suspicious.blockSignals(True)
+        self._chip_suspicious.setChecked(enabled)
+        self._chip_suspicious.blockSignals(False)
+        self._update_stats_label()
+
+    def _on_suspicious_chip_toggled(self, checked: bool) -> None:
+        self._act_only_susp.setChecked(checked)  # action handler does the rest
+
+    def _on_inspector_toggled(self, visible: bool) -> None:
+        self._inspector_panel.setVisible(visible)
+
+    # -- Time range filter ----------------------------------------------------
+
+    def _on_time_filter_changed(self, *_args) -> None:
+        self._time_from_edit.setEnabled(self._time_from_check.isChecked())
+        self._time_to_edit.setEnabled(self._time_to_check.isChecked())
+
+        after = before = None
+        if self._time_from_check.isChecked():
+            after = self._time_from_edit.dateTime().toPyDateTime().replace(tzinfo=timezone.utc)
+        if self._time_to_check.isChecked():
+            before = self._time_to_edit.dateTime().toPyDateTime().replace(tzinfo=timezone.utc)
+        self._proxy.set_time_range(after, before)
+        self._update_stats_label()
+
+    def _apply_time_preset(self, hours: int) -> None:
+        now = QDateTime.currentDateTimeUtc()
+        self._time_from_edit.setDateTime(now.addSecs(-hours * 3600))
+        self._time_to_edit.setDateTime(now)
+        self._time_from_check.setChecked(True)
+        self._time_to_check.setChecked(True)
+        self._on_time_filter_changed()
+
+    def _clear_time_filter(self) -> None:
+        self._time_from_check.setChecked(False)
+        self._time_to_check.setChecked(False)
+        self._on_time_filter_changed()
 
     def _on_search_changed(self) -> None:
         self._proxy.set_search(
@@ -1821,11 +2065,9 @@ class MainWindow(QMainWindow):
         total = self._record_model.rowCount()
         suspicious = sum(1 for r in self._record_model.records if self._record_model.is_suspicious(r))
         downloads = sum(1 for r in self._record_model.records if r.is_download)
-        self._stats_label.setText(
-            f"Visible: {visible:,} / {total:,} record(s)"
-            f"  |  Downloads: {downloads:,}"
-            f"  |  Suspicious: {suspicious:,}"
-        )
+        self._stats_label.setText(f"Visible: {visible:,} / {total:,} record(s)")
+        self._chip_downloads.setText(f"Downloads: {downloads:,}")
+        self._chip_suspicious.setText(f"Suspicious: {suspicious:,}")
         self._update_status()
 
     def _update_status(self, message: Optional[str] = None) -> None:
@@ -1840,19 +2082,13 @@ class MainWindow(QMainWindow):
         )
 
     def _set_busy(self, message: str) -> None:
+        # Note: no processEvents() here - the heavy lifting happens on worker
+        # threads, and manually pumping the event loop invites re-entrancy
+        # bugs (user actions firing mid-update).
         self._status_main.setText(message)
-        QApplication.processEvents()
 
     def _set_idle(self, message: str) -> None:
         self._status_main.setText(message)
-
-
-def _truncate(text: str, limit: int) -> str:
-    if not text:
-        return ""
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)] + "\u2026"
 
 
 # ---------------------------------------------------------------------------
@@ -1868,6 +2104,16 @@ def build_application(argv: Optional[Sequence[str]] = None) -> QApplication:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName(ORG_NAME)
     app.setStyle("Fusion")
+
+    # Prefer the Win11 variable font; falls back to classic Segoe UI / the
+    # platform default elsewhere.
+    font = app.font()
+    font.setFamilies(["Segoe UI Variable Text", "Segoe UI", "Inter", "sans-serif"])
+    app.setFont(font)
+
+    icon_path = Path(__file__).resolve().parent.parent / "assets" / "icon.png"
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
     return app
 
 

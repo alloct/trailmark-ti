@@ -5,9 +5,11 @@
 Trailmark walks a triage collection or mounted disk image, automatically
 locates every known browser history artifact (Chrome, Edge, Brave, Opera,
 Vivaldi, AVAST Browser, Firefox, Safari, IE/Windows History, RDP Cache),
-parses each SQLite database **read-only**, and merges the records into a
-single sortable, searchable, dark-themed view with suspicious-keyword
-highlighting and CSV / JSON / HTML report export.
+parses each SQLite database from an **evidence-safe temporary copy** (with
+write-ahead-log recovery, so the newest activity is never missed), and merges
+**one record per visit** into a single sortable, searchable, dark-themed view
+with suspicious-keyword highlighting, a time-range filter, a record
+inspector, and CSV / JSON / HTML report export.
 
 ---
 
@@ -16,9 +18,18 @@ highlighting and CSV / JSON / HTML report export.
 - **Multi-browser** support: Chromium-based (Chrome, Edge, Brave, Opera,
   Vivaldi, AVAST), Firefox, Safari, plus IE/Windows History and RDP Cache
   folder artifacts.
-- **Read-only, evidence-safe** parsing - SQLite files (and their WAL/SHM
-  sidecars) are copied to a per-scan temp directory and opened with
-  `mode=ro&immutable=1`.
+- **Evidence-safe parsing with WAL recovery** - SQLite files (and their
+  WAL/SHM sidecars) are copied to a per-scan temp directory. The *copy* is
+  opened just long enough to checkpoint any hot write-ahead log (visits not
+  yet merged into the main database - typically the most recent activity),
+  then switched to `query_only` mode. The original evidence file is never
+  opened at all.
+- **One record per visit** - Chromium `visits`, Firefox `moz_historyvisits`,
+  and Safari `history_visits` rows are emitted individually, preserving
+  repeat visits, ordering, transition types, redirect qualifiers, and
+  `from_visit` chains (in the record's `extra` payload). Chromium
+  `keyword_search_terms` rows surface typed search queries as `SEARCH`
+  records.
 - **History + Download events in one view** - the Chromium `downloads` /
   `downloads_url_chains` tables and the Firefox `moz_annos`
   download-annotation rows are parsed alongside visits, with the source URL,
@@ -42,7 +53,21 @@ highlighting and CSV / JSON / HTML report export.
   matched against URL, title, and download target so suspicious filenames
   light up too.
 - **Search & filter bar** with optional regex and case-sensitive modes plus
-  per-browser, per-user, and per-event filters.
+  per-browser, per-user, and per-event filters. Search is debounced and
+  backed by per-record caches so filtering stays smooth on six-figure record
+  counts.
+- **Time-range filter** with From/To (UTC) bounds and Last 24h / 7d / 30d
+  presets - answer "what happened in the incident window" in two clicks.
+- **Record inspector** (`Ctrl+I`) - full untruncated record detail beside the
+  table: defanged URL, host, decoded query parameters, download fields, and
+  the parser's `extra` payload (redirect chains, visit durations, iCloud sync
+  flags, ...).
+- **Safe URL handling** - URLs are *defanged* everywhere they are displayed
+  or exported for reporting (`hxxps[://]evil[.]example`). Nothing opens in a
+  browser on double-click; *Open URL in Browser* is an explicit context-menu
+  action behind a confirmation prompt, restricted to http/https.
+- **Clickable stat chips** - the Downloads and Suspicious totals under the
+  record table are one-click filters.
 - **Background worker threads** so the UI never freezes on large collections.
 - **Export** filtered or full result sets to CSV (UTF-8 BOM for Excel
   compatibility), JSON, or a self-contained dark-themed HTML report -
@@ -176,8 +201,12 @@ flags, and other preferences are stored at
 - Source files are never opened in place - they are copied (along with
   their `-wal` / `-shm` / `-journal` sidecars) into a per-scan UUID-suffixed
   temp directory.
-- SQLite is opened with `mode=ro&immutable=1`. Even an accidental write
-  cannot mutate the copy, let alone the original.
+- The temporary copy is opened writable just long enough to checkpoint any
+  hot write-ahead log into it (`PRAGMA wal_checkpoint`), then the connection
+  is switched to `PRAGMA query_only = ON` for all reads. This recovers
+  not-yet-checkpointed visits that `immutable=1` would silently discard,
+  while still guaranteeing the *original* artifact is never touched.
+- HTML reports contain no live hyperlinks: every URL is rendered defanged.
 - Orphaned temp directories from a previous crash are wiped at startup.
 - The SHA256 surfaced in the metadata panel, JSON export, and HTML report
   is computed on demand to support chain-of-custody documentation.

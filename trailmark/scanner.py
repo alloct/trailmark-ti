@@ -140,8 +140,12 @@ MACOS_PATTERNS: List[BrowserPattern] = [
 
 ALL_PATTERNS: List[BrowserPattern] = WINDOWS_PATTERNS + MACOS_PATTERNS
 
+# Patterns are anchored to the end of the path. Without the anchor, folder
+# patterns like ``...\Windows\History`` also match every *descendant*
+# (``History\History.IE5\...``, ``Cache\bin1``), yielding duplicate artifacts
+# on real disk images.
 _COMPILED_PATTERNS: List[Tuple[BrowserPattern, re.Pattern]] = [
-    (p, re.compile(p.pattern, re.IGNORECASE)) for p in ALL_PATTERNS
+    (p, re.compile(p.pattern + r"[\\/]?$", re.IGNORECASE)) for p in ALL_PATTERNS
 ]
 
 # Filenames we shortcut on so we can skip the expensive regex check when the
@@ -206,11 +210,14 @@ def _extract_username(path: Path, platform: str) -> str:
     parts = [p for p in path.parts if p not in ("\\", "/")]
     lowered = [p.lower() for p in parts]
 
+    # Search from the RIGHT: when a triage collection is staged under the
+    # analyst's own profile (``C:\Users\analyst\...\Users\subject\AppData``)
+    # the path contains two marker segments, and the one closest to the
+    # artifact is the subject's.
     target_markers = ("appdata",) if platform == "windows" else ("library",)
     for marker in target_markers:
-        if marker in lowered:
-            idx = lowered.index(marker)
-            if idx > 0:
+        for idx in range(len(lowered) - 1, 0, -1):
+            if lowered[idx] == marker:
                 return parts[idx - 1]
 
     return "unknown"
@@ -223,15 +230,19 @@ def _extract_profile(path: Path, pattern: BrowserPattern) -> str:
     if pattern.is_directory:
         return ""
 
+    # Compare casefolded: the path regexes match case-insensitively, so the
+    # profile lookup must too (triage tools frequently lowercase paths).
+    lowered = [p.casefold() for p in parts]
+
     if pattern.browser in CHROMIUM_BROWSERS:
-        for marker in ("User Data", "Chrome", "Microsoft Edge"):
-            if marker in parts:
-                idx = parts.index(marker)
+        for marker in ("user data", "chrome", "microsoft edge"):
+            if marker in lowered:
+                idx = lowered.index(marker)
                 if idx + 1 < len(parts) - 1:
                     return parts[idx + 1]
     if pattern.browser in FIREFOX_BROWSERS:
-        if "Profiles" in parts:
-            idx = parts.index("Profiles")
+        if "profiles" in lowered:
+            idx = lowered.index("profiles")
             if idx + 1 < len(parts) - 1:
                 return parts[idx + 1]
     return ""
@@ -291,7 +302,10 @@ def _build_artifact(path: Path, pattern: BrowserPattern, compute_hash: bool) -> 
     stat = _safe_stat(path)
     size = stat.st_size if (stat and not pattern.is_directory) else 0
     mtime = _epoch_to_dt(stat.st_mtime) if stat else None
-    ctime = _epoch_to_dt(stat.st_ctime) if stat else None
+    # Prefer the true creation time where the OS exposes it (st_birthtime on
+    # macOS/BSD and Python 3.12+ on Windows). st_ctime is inode-change time on
+    # POSIX, which would be misleading in a forensic "Created" column.
+    ctime = _epoch_to_dt(getattr(stat, "st_birthtime", None) or stat.st_ctime) if stat else None
     sha = compute_sha256(path) if (compute_hash and not pattern.is_directory) else None
 
     artifact = HistoryArtifact(
@@ -356,7 +370,7 @@ def scan_directory(
     _log.info("Beginning scan of %s (compute_hash=%s)", root, compute_hash)
     start = time.monotonic()
 
-    for current_dir, _dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
+    for current_dir, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
         if cancel_check and cancel_check():
             _log.info("Scan cancelled by user")
             break
@@ -364,12 +378,15 @@ def scan_directory(
         current_path = Path(current_dir)
 
         # Directory artifacts (IE History, RDP cache, etc.) are matched on the
-        # current folder. Walk handles their children itself which is fine,
-        # but we don't want to descend into "Cache" sub-folders blindly.
+        # current folder. Once matched, prune the descent: the folder parser
+        # enumerates children itself, and walking on would both waste time and
+        # (before patterns were anchored) re-match subfolders as duplicates.
         dir_artifact_pattern = _match_pattern(current_path, is_dir=True)
         if dir_artifact_pattern is not None:
             found += 1
             yield _build_artifact(current_path, dir_artifact_pattern, compute_hash=False)
+            dirnames[:] = []
+            continue
 
         for filename in filenames:
             if cancel_check and cancel_check():

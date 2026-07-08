@@ -19,6 +19,8 @@ from typing import Iterable, List, Optional, Sequence
 from .logging_setup import get_logger
 from .parser import HistoryRecord, ParseResult
 from .scanner import HistoryArtifact
+from .theme import PALETTE
+from .util import defang_url, format_bytes, truncate as _truncate
 
 _log = get_logger(__name__)
 
@@ -136,15 +138,15 @@ _HTML_TEMPLATE = """<!doctype html>
 <title>Trailmark - Browser History Report</title>
 <style>
 :root {{
-  --bg: #14171d;
-  --panel: #1c2129;
-  --panel-2: #232a35;
-  --border: #303846;
-  --text: #d8dee9;
-  --muted: #8a93a4;
-  --accent: #5294e2;
-  --danger: #ff6b6b;
-  --warn: #f0c674;
+  --bg: {c_bg};
+  --panel: {c_panel};
+  --panel-2: {c_panel2};
+  --border: {c_border};
+  --text: {c_text};
+  --muted: {c_muted};
+  --accent: {c_accent};
+  --danger: {c_danger};
+  --warn: {c_warn};
 }}
 * {{ box-sizing: border-box; }}
 body {{
@@ -189,7 +191,7 @@ th, td {{
   word-break: break-word;
 }}
 th {{ background: var(--panel-2); color: #fff; font-weight: 600; position: sticky; top: 0; }}
-tr:hover td {{ background: #2a3140; }}
+tr:hover td {{ background: var(--panel-2); }}
 tr.suspicious td {{ background: rgba(255, 107, 107, 0.10); }}
 tr.suspicious td:first-child {{ border-left: 3px solid var(--danger); }}
 .controls {{
@@ -223,6 +225,7 @@ input[type=search] {{
 .tag-download {{ background: rgba(82, 148, 226, 0.16); border-color: var(--accent); color: var(--accent); }}
 a {{ color: var(--accent); text-decoration: none; }}
 a:hover {{ text-decoration: underline; }}
+.url {{ font-family: Consolas, 'Cascadia Mono', monospace; color: var(--accent); }}
 .errors {{ color: var(--warn); }}
 .footer {{ margin-top: 32px; color: var(--muted); font-size: 11px; }}
 @media print {{
@@ -316,22 +319,7 @@ def _build_summary_cards(records: Sequence[HistoryRecord], artifacts: Sequence[H
     return "\n".join(cards)
 
 
-def _format_size(n: int) -> str:
-    """Return a short human-friendly byte count (e.g. ``12.4 MB``)."""
-    try:
-        value = float(n)
-    except (TypeError, ValueError):
-        return ""
-    if value <= 0:
-        return ""
-    units = ["B", "KB", "MB", "GB", "TB"]
-    idx = 0
-    while value >= 1024 and idx < len(units) - 1:
-        value /= 1024
-        idx += 1
-    if idx == 0:
-        return f"{int(value)} {units[idx]}"
-    return f"{value:.2f} {units[idx]}"
+_format_size = format_bytes
 
 
 def _card(label: str, value: str) -> str:
@@ -424,9 +412,14 @@ def export_html(
         if record.event_type == "download":
             classes.append("download")
         cls = f' class="{" ".join(classes)}"' if classes else ""
+        # URLs are rendered *defanged and non-clickable*. Evidence URLs are
+        # hostile by definition: a live <a href> in a report that gets opened
+        # on an analyst (or customer) workstation is a drive-by waiting to
+        # happen, and javascript:/data: schemes would survive html.escape.
+        defanged = defang_url(record.url)
         url_link = (
-            f'<a href="{html.escape(record.url, quote=True)}" target="_blank" rel="noopener noreferrer">'
-            f"{html.escape(_truncate(record.url, 120))}</a>"
+            f'<span class="url" title="{html.escape(defanged, quote=True)}">'
+            f"{html.escape(_truncate(defanged, 120))}</span>"
             if record.url
             else ""
         )
@@ -475,19 +468,21 @@ def export_html(
         summary_cards=_build_summary_cards(records_list, artifacts_list),
         artifact_section=_build_artifact_section(artifacts_list, parse_results_list),
         records_rows="\n".join(rows_html) if rows_html else '<tr><td colspan="11">No records.</td></tr>',
+        # Shared design tokens - the report matches the app theme.
+        c_bg=PALETTE["bg"],
+        c_panel=PALETTE["surface"],
+        c_panel2=PALETTE["raised"],
+        c_border=PALETTE["border"],
+        c_text=PALETTE["text"],
+        c_muted=PALETTE["muted"],
+        c_accent=PALETTE["accent"],
+        c_danger=PALETTE["danger"],
+        c_warn=PALETTE["warn"],
     )
 
     destination.write_text(html_doc, encoding="utf-8")
     _log.info("Wrote HTML report to %s (%d records)", destination, len(records_list))
     return destination
-
-
-def _truncate(text: str, limit: int) -> str:
-    if not text:
-        return ""
-    if len(text) <= limit:
-        return text
-    return text[: max(0, limit - 1)] + "\u2026"
 
 
 __all__ = ["export_csv", "export_json", "export_html", "CSV_COLUMNS"]
